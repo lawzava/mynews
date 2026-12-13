@@ -6,12 +6,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+
       - name: Setup Go for use with actions
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26"
-
-      - uses: actions/checkout@v5
+          go-version-file: go.mod
 
       - name: Run tests
         run: go test -tags=test -race ./...

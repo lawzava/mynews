@@ -2,11 +2,26 @@ package scorer //nolint:testpackage // tests exercise unexported parser/model he
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestLocalModelChecksDimensions(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeTestModel(t, root)
+	dir := filepath.Join(root, sanitizeModelName(testModelName))
+	writeTestJSON(t, filepath.Join(dir, configFileName), `{"hidden_dim":3}`)
+
+	_, err := loadLocalModel2Vec(dir)
+	if !errors.Is(err, errHiddenDimMismatch) {
+		t.Fatalf("local model with incompatible dimensions: %v", err)
+	}
+}
 
 const (
 	floatTolerance = 1e-6
@@ -33,6 +48,30 @@ func TestModel2VecEncodeMeansRowsAndNormalizes(t *testing.T) {
 	want := []float32{float32(wantScale), float32(wantScale)}
 
 	assertFloat32Slice(t, vector, want)
+}
+
+func TestModelRejectsIncompatibleTokenizer(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeTestModel(t, dir)
+
+	for _, data := range []string{
+		`{"model":{"unk_token":"?","vocab":{"?":0,"word":-1}}}`,
+		`{"model":{"unk_token":"?","vocab":{"?":4}}}`,
+		`{"model":{"type":"BPE","unk_token":"?","vocab":{"?":0}}}`,
+		`{"model":{"continuing_subword_prefix":"@@","unk_token":"?","vocab":{"?":0}}}`,
+		`{"model":{"continuing_subword_prefix":"","unk_token":"?","vocab":{"?":0}}}`,
+		`{"normalizer":{"type":"NFC"},"model":{"unk_token":"?","vocab":{"?":0}}}`,
+		`{"pre_tokenizer":{"type":"Whitespace"},"model":{"unk_token":"?","vocab":{"?":0}}}`,
+	} {
+		writeTestJSON(t, filepath.Join(dir, sanitizeModelName(testModelName), tokenizerFileName), data)
+
+		_, err := loadModel2Vec(t.Context(), model2VecLoadConfig{modelDir: dir, modelName: testModelName})
+		if err == nil {
+			t.Errorf("accepted incompatible tokenizer: %s", data)
+		}
+	}
 }
 
 func TestEmbeddingScorerUsesBestInterest(t *testing.T) {

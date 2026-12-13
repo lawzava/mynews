@@ -48,13 +48,13 @@ func TestFromURLFetchesFeedFromHTTP2RejectingServer(t *testing.T) {
 
 	server, client := newHNLikeServer(t)
 
-	body, err := fromURL(t.Context(), client, server.URL)
+	response, err := fromURL(t.Context(), client, server.URL, nil)
 	if err != nil {
 		t.Fatalf("fromURL: %v", err)
 	}
 
-	if !strings.Contains(string(body), "<rss") {
-		t.Fatalf("body = %q, want RSS feed", body)
+	if !strings.Contains(string(response.body), "<rss") {
+		t.Fatalf("body = %q, want RSS feed", response.body)
 	}
 }
 
@@ -66,7 +66,7 @@ func TestFromURLReportsStatusCode(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	_, err := fromURL(t.Context(), newClient(), server.URL)
+	_, err := fromURL(t.Context(), newClient(), server.URL, nil)
 	if err == nil {
 		t.Fatal("fromURL succeeded, want bad response code error")
 	}

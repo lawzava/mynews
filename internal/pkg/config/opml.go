@@ -63,11 +63,16 @@ func importOPMLFile(opmlPath, configPath string, log *logger.Log) error {
 	sources := make([]fileStructureSource, len(urls))
 
 	for idx, url := range urls {
+		if !validHTTPURL(url) {
+			return fmt.Errorf("%w: invalid OPML feed URL at index %d", errInvalidConfig, idx)
+		}
+
 		sources[idx] = fileStructureSource{
 			URL:                  url,
 			IgnoreStoriesBefore:  "",
 			MustIncludeAnyOf:     nil,
 			MustExcludeAnyOf:     nil,
+			ExtraTrackingParams:  nil,
 			MatchKeywordsAsWords: false,
 			MatchKeywordsOrScore: false,
 			MinScore:             nil,
@@ -79,7 +84,12 @@ func importOPMLFile(opmlPath, configPath string, log *logger.Log) error {
 
 	fileStruct := leanFileStructure(sources)
 
+	err = writeConfigFile(configPath, &fileStruct)
+	if err != nil {
+		return err
+	}
+
 	log.Info(fmt.Sprintf("Imported %d feeds from '%s'", len(urls), opmlPath))
 
-	return writeConfigFile(configPath, &fileStruct)
+	return nil
 }

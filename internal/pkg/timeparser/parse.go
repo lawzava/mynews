@@ -2,7 +2,6 @@ package timeparser
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -18,31 +17,72 @@ func ParseUTC(timestampString string) (time.Time, error) {
 		return time.Time{}, errEmptyInputString
 	}
 
-	for _, f := range &dateFormats {
-		parsedTimestamp, err := time.Parse(f, datetime)
-		if err == nil {
-			return parsedTimestamp, nil
-		}
-	}
+	datetime = preferNumericZone(datetime)
 
-	for _, format := range &dateFormatsWithNamedZone {
-		timestamp, err := time.Parse(format, datetime)
+	for _, format := range &dateFormats {
+		timestamp, err := time.ParseInLocation(format, datetime, time.UTC)
 		if err != nil {
 			continue
 		}
 
-		var loc *time.Location
+		// Go assigns unknown abbreviations a zero offset. Only correct
+		// name-only layouts: an explicit numeric offset takes precedence.
+		if strings.Contains(format, "MST") && !strings.Contains(format, "-07") {
+			zone, _ := timestamp.Zone()
 
-		loc, err = time.LoadLocation(timestamp.Location().String())
-		if err != nil {
-			return timestamp, fmt.Errorf("failed to parse time: %w", err)
+			hours, known := zoneHours[zone]
+			if !known {
+				continue
+			}
+
+			timestamp = timestamp.Add(-time.Duration(hours) * time.Hour)
 		}
 
-		timestamp, err = time.ParseInLocation(format, timestampString, loc)
-		if err == nil {
-			return timestamp, nil
-		}
+		return timestamp.UTC(), nil
 	}
 
-	return time.Time{}.UTC(), errFailedtoParseTime
+	return time.Time{}, errFailedtoParseTime
+}
+
+// Go treats UTC specially even alongside an explicit offset, and consumes
+// the hour in GMT+03:00. Strip redundant labels before parsing the offset.
+func preferNumericZone(value string) string {
+	sign := strings.LastIndexAny(value, "+-")
+	if sign < 0 || !strings.Contains(value[:sign], ":") {
+		return value
+	}
+
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+	before, after := value[:sign], value[sign:]
+	label := strings.TrimRight(before, " ")
+
+	prefix := strings.TrimRight(label, letters)
+	if len(label)-len(prefix) >= len("UTC") && strings.HasSuffix(prefix, " ") {
+		return prefix + after
+	}
+
+	offset := strings.TrimRight(after, letters)
+	if strings.HasSuffix(offset, " ") && strings.Trim(offset, "+-0123456789: ") == "" {
+		return before + strings.TrimSpace(offset)
+	}
+
+	return value
+}
+
+const (
+	centralEurope = 1
+	easternEurope = 2
+	japan         = 9
+	eastAustralia = 10
+)
+
+// Fixed feed abbreviations in hours east of UTC, independent of the host's local zone.
+var zoneHours = map[string]int{ //nolint:gochecknoglobals // read-only lookup
+	"UTC": 0, "GMT": 0, "JST": japan,
+	"CET": centralEurope, "CEST": centralEurope + 1,
+	"EET": easternEurope, "EEST": easternEurope + 1,
+	"AEST": eastAustralia, "AEDT": eastAustralia + 1,
+	"EST": -5, "EDT": -4, "CST": -6, "CDT": -5,
+	"MST": -7, "MDT": -6, "PST": -8, "PDT": -7,
 }

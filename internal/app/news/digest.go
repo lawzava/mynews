@@ -1,34 +1,43 @@
 package news
 
 import (
+	"cmp"
 	"mynews/internal/pkg/broadcast"
 	"mynews/internal/pkg/config"
-	"sort"
-	"sync"
+	"slices"
 	"time"
 )
 
-// digestEntry pairs a buffered story with its dedup key so the digest can mark
-// it sent only after a successful flush.
 type digestEntry struct {
-	story   broadcast.Story
-	storyID string
+	Story     broadcast.Story `json:"story"`
+	StoryID   string          `json:"storyID"`
+	Published time.Time       `json:"published"`
 }
 
-// digest batches the highest-scoring stories for an app and emits them on a fixed
-// interval instead of broadcasting each story as it arrives.
+func rank(left, right *digestEntry) int {
+	// Syndicated copies can share a key and timestamp but differ in content.
+	// Do not let network completion order choose the delivered payload.
+	return cmp.Or(cmp.Compare(right.Story.Score, left.Story.Score),
+		right.Published.Compare(left.Published), cmp.Compare(left.StoryID, right.StoryID),
+		cmp.Compare(left.Story.Title, right.Story.Title), cmp.Compare(left.Story.URL, right.Story.URL),
+		cmp.Compare(left.Story.Summary, right.Story.Summary), cmp.Compare(left.Story.Reason, right.Story.Reason))
+}
+
+// Only the polling goroutine touches delivery state. Feed workers return items
+// to it as they finish; they never read or write a queue.
 type digest struct {
+	*window
+
 	every  time.Duration
 	topN   int
 	target broadcast.Broadcast
-
-	mutex     sync.Mutex
-	buffer    []digestEntry
-	nextFlush time.Time
 }
 
-// buildDigests returns a digest per app (nil for apps without a digest config),
-// aligned by index with cfg.Apps.
+type window struct {
+	Entries   []*digestEntry `json:"entries"`
+	NextFlush time.Time      `json:"nextFlush"`
+}
+
 func buildDigests(cfg *config.Config) []*digest {
 	digests := make([]*digest, len(cfg.Apps))
 	now := time.Now()
@@ -44,64 +53,44 @@ func buildDigests(cfg *config.Config) []*digest {
 
 func newDigest(cfg *config.DigestConfig, target broadcast.Broadcast, now time.Time) *digest {
 	return &digest{
-		every:     cfg.Every,
-		topN:      cfg.TopN,
-		target:    target,
-		mutex:     sync.Mutex{},
-		buffer:    nil,
-		nextFlush: now.Add(cfg.Every),
+		every: cfg.Every, topN: cfg.TopN, target: target,
+		window: &window{Entries: nil, NextFlush: now.Add(cfg.Every)},
 	}
 }
 
-// add buffers a story, deduping by storyID and keeping only the top-N highest
-// scoring entries so memory stays bounded regardless of feed volume or interval.
 func (d *digest) add(entry *digestEntry) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-
-	for idx := range d.buffer {
-		if d.buffer[idx].storyID == entry.storyID {
-			if entry.story.Score > d.buffer[idx].story.Score {
-				d.buffer[idx] = *entry // keep the higher-scoring view of the story
+	for idx, old := range d.Entries {
+		if old.StoryID == entry.StoryID {
+			if rank(entry, old) < 0 {
+				d.Entries[idx] = entry
 			}
 
 			return
 		}
 	}
 
-	d.buffer = append(d.buffer, *entry)
-	if len(d.buffer) <= d.topN {
+	if len(d.Entries) < d.topN {
+		d.Entries = append(d.Entries, entry)
+
 		return
 	}
 
-	lowestIdx := 0
-	for idx := range d.buffer {
-		if d.buffer[idx].story.Score < d.buffer[lowestIdx].story.Score {
-			lowestIdx = idx
-		}
+	worst := slices.MaxFunc(d.Entries, rank)
+	if rank(entry, worst) < 0 {
+		*worst = *entry
 	}
-
-	d.buffer = append(d.buffer[:lowestIdx], d.buffer[lowestIdx+1:]...)
 }
 
-// drainIfDue returns the buffered entries (highest score first) and resets the
-// timer once the interval has elapsed; otherwise it returns nil. Entries not
-// successfully sent are left unmarked and re-collected on the next cycle.
-func (d *digest) drainIfDue(now time.Time) []digestEntry {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-
-	if now.Before(d.nextFlush) {
+func (d *digest) drainIfDue(now time.Time) []*digestEntry {
+	if now.Before(d.NextFlush) {
 		return nil
 	}
 
-	entries := d.buffer
-	d.buffer = nil
-	d.nextFlush = now.Add(d.every)
+	entries := d.Entries
+	d.Entries = nil
+	d.NextFlush = now.Add(d.every)
 
-	sort.Slice(entries, func(left, right int) bool {
-		return entries[left].story.Score > entries[right].story.Score
-	})
+	slices.SortFunc(entries, rank)
 
 	return entries
 }

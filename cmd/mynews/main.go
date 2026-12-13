@@ -20,16 +20,16 @@ func main() {
 
 	cfg, err := config.New(log)
 	if err != nil {
-		if errors.Is(err, config.ErrCreatedNewFile) {
-			os.Exit(0)
+		if errors.Is(err, config.ErrCreatedNewFile) || errors.Is(err, config.ErrValidated) {
+			return
 		}
 
 		log.Fatal("initiating config failed", err)
 	}
 
-	if cfg == nil {
-		log.Warn("config is empty, exiting (if you have just created config, start the app again without create action)")
-		os.Exit(0)
+	err = cfg.PrepareStorage(log)
+	if err != nil {
+		log.Fatal("preparing storage failed", err)
 	}
 
 	met := metrics.New(cfg.SleepDurationBetweenFeedParsing * healthStaleCycles)
@@ -56,23 +56,12 @@ func main() {
 
 	stop() // restore default signal handling while we shut down
 
-	shutdown(cfg, &newsRunner, log)
+	closeErr := newsRunner.Close()
+	if closeErr != nil {
+		log.Fatal("failed to checkpoint or close news runner", closeErr)
+	}
 
 	if runErr != nil {
 		log.Fatal("failed running feed", runErr)
-	}
-}
-
-// shutdown releases runner resources and persists the dedup store. It runs after
-// Run has returned, so no goroutine is mutating the store during the dump.
-func shutdown(cfg *config.Config, newsRunner *news.News, log *logger.Log) {
-	closeErr := newsRunner.Close()
-	if closeErr != nil {
-		log.WarnErr("failed to close news runner", closeErr)
-	}
-
-	dumpErr := cfg.Store.DumpToFile(cfg.StorageFilePath)
-	if dumpErr != nil {
-		log.Fatal("failed to dump storage file", dumpErr)
 	}
 }

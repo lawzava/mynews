@@ -3,6 +3,8 @@
 	"sleepDurationBetweenBroadcasts": "10s",
 	"storageFilePath": "",
 	"metricsAddr": "",
+	"scoringErrorPolicy": "accept",
+	"hackerNewsErrorPolicy": "retry",
 	"apps": [
 		{
 			"broadcastType": "stdout",
@@ -13,8 +15,13 @@
 			"webhookURL": "",
 			"sources": [
 				{
-					"url": "https://hnrss.org/newest.atom",
-					"ignoreStoriesBefore": "2020-04-20T00:00:00Z",
+					"url": "https://news.ycombinator.com/rss",
+					"ignoreStoriesBefore": "24h",
+					"matchKeywordsAsWords": true,
+					"matchKeywordsOrScore": true,
+					"minHackerNewsScore": 100,
+					"minScore": 0.25,
+					"extraTrackingParams": [],
 					"mustIncludeAnyOf": [
 						"linux",
 						"golang",
@@ -62,7 +69,7 @@
 		],
 		"modelName": "",
 		"modelDir": "",
-		"minScore": 0,
+		"minScore": 0.2,
 		"disableArticleSummaries": false
 	}
 }

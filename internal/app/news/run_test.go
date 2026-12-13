@@ -1,4 +1,4 @@
-//nolint:testpackage // exercises unexported parseApp and News internals
+//nolint:testpackage // exercises unexported pollFeeds and News internals
 package news
 
 import (
@@ -80,19 +80,21 @@ func TestStoryAbsentForOneCycleIsNotRebroadcast(t *testing.T) {
 	log := logger.New(logger.Error)
 
 	// Cycle 1: the story is in the feed and is broadcast.
-	news.parseApp(ctx, app, nil, log)
+	news.cfg.Apps = []config.App{app}
+	news.digests = []*digest{nil}
+	news.pollFeeds(ctx, log)
 
 	// Cycle 2: the story momentarily drops out of the feed.
 	server.setBody(rssFeedWith(""))
 	time.Sleep(2 * time.Millisecond) // ensure the cycle boundary has a later timestamp
 
-	news.parseApp(ctx, app, nil, log)
+	news.pollFeeds(ctx, log)
 
 	// Cycle 3: the story reappears.
 	server.setBody(rssFeedWith(storyItem))
 	time.Sleep(2 * time.Millisecond)
 
-	news.parseApp(ctx, app, nil, log)
+	news.pollFeeds(ctx, log)
 
 	if len(capture.sent) != 1 {
 		t.Fatalf("story was broadcast %d times, want exactly 1", len(capture.sent))
@@ -138,21 +140,22 @@ func TestDigestStoryAbsentForOneCycleIsNotRebroadcast(t *testing.T) {
 	log := logger.New(logger.Error)
 
 	// Cycle 1: the story is buffered, then sent when the digest flushes.
-	news.parseApp(ctx, app, dig, log)
+	news.cfg.Apps = []config.App{app}
+	news.pollFeeds(ctx, log)
 	news.flushDigests(ctx, log)
 
 	// Cycle 2: the story momentarily drops out of the feed.
 	server.setBody(rssFeedWith(""))
 	time.Sleep(2 * time.Millisecond) // ensure the cycle boundary has a later timestamp
 
-	news.parseApp(ctx, app, dig, log)
+	news.pollFeeds(ctx, log)
 	news.flushDigests(ctx, log)
 
 	// Cycle 3: the story reappears.
 	server.setBody(rssFeedWith(storyItem))
 	time.Sleep(2 * time.Millisecond)
 
-	news.parseApp(ctx, app, dig, log)
+	news.pollFeeds(ctx, log)
 	news.flushDigests(ctx, log)
 
 	if len(capture.sent) != 1 {

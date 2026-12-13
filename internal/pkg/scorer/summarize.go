@@ -3,7 +3,6 @@ package scorer
 import (
 	"context"
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -18,7 +17,14 @@ const (
 	minLowercaseRatio   = 0.5 // prose has many lowercase function words; nav menus do not
 )
 
-var sentenceBoundaryRe = regexp.MustCompile(`[.!?]+\s+`)
+var (
+	sentenceBoundaryRe = regexp.MustCompile(`[.!?]+\s+`)
+	boilerplateRe      = regexp.MustCompile(`(?i)\b(?:` +
+		`we use cookies|(?:our|this) (?:web)?site uses cookies|(?:agree|consent) to our use of cookies|` +
+		`accept (?:all )?cookies|cookie (?:settings|preferences)|(?:read|see|view) our cookie policy|` +
+		`skip to (?:the )?(?:main )?(?:content|navigation)|toggle navigation|back to top|all rights reserved` +
+		`)\b`)
+)
 
 // Summarize returns the article sentence most similar to the title, computed with
 // the static embeddings already loaded for scoring. It is extractive: it selects
@@ -36,7 +42,7 @@ func (scorer *EmbeddingScorer) Summarize(ctx context.Context, title, body string
 
 	titleEmbedding := scorer.model.encode(title)
 	best := ""
-	bestScore := math.Inf(-1)
+	bestScore := 0.0 // zero vectors and nonpositive similarities provide no evidence
 
 	for _, sentence := range sentences {
 		similarity := cosineSimilarity(scorer.model.encode(sentence), titleEmbedding)
@@ -61,7 +67,7 @@ func splitSentences(body string) []string {
 			continue
 		}
 
-		if !looksLikeProse(part) {
+		if !looksLikeProse(part) || boilerplateRe.MatchString(part) {
 			continue
 		}
 

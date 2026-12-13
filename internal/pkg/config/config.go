@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,13 +12,30 @@ import (
 	"time"
 )
 
-var ErrCreatedNewFile = errors.New("created new file")
+var (
+	ErrCreatedNewFile = errors.New("created new file")
+	ErrValidated      = errors.New("configuration validated")
+	errMode           = errors.New("use only one of -create, -import-opml and -validate")
+)
+
+// ErrorPolicy applies when a score cannot be obtained, not when it is low.
+// Accept passes the failed check (the default). Retry leaves the story unseen.
+// Reject records it in the target's seen store for the usual dedup lifetime.
+type ErrorPolicy string
+
+const (
+	Accept ErrorPolicy = "accept"
+	Reject ErrorPolicy = "reject"
+	Retry  ErrorPolicy = "retry"
+)
 
 type Source struct {
 	URL                  string
 	IgnoreStoriesBefore  time.Time
+	StoryWindow          time.Duration // relative to each evaluation; zero uses IgnoreStoriesBefore
 	MustIncludeKeywords  []string
 	MustExcludeKeywords  []string
+	ExtraTrackingParams  []string
 	MatchKeywordsAsWords bool
 	MatchKeywordsOrScore bool
 	StatusPage           bool     // used when links in feed does not change but timestamp changes
@@ -35,7 +53,9 @@ type Config struct {
 
 	Apps []App
 
-	Scoring *ScoringConfig
+	Scoring               *ScoringConfig
+	ScoringErrorPolicy    ErrorPolicy
+	HackerNewsErrorPolicy ErrorPolicy
 
 	// MetricsAddr, when set (e.g. ":8080"), serves /healthz and /metrics.
 	MetricsAddr string
@@ -79,10 +99,14 @@ const (
 	defaultIgnoreStoriesBefore = 24 * time.Hour
 )
 
+func conflictingModes(createSample, validateOnly bool, importOPML string) bool {
+	return (createSample && importOPML != "") || (validateOnly && (createSample || importOPML != ""))
+}
+
 func New(log *logger.Log) (*Config, error) {
 	var (
 		configFileLocation, storageFileLocation, importOPML string
-		createSample                                        bool
+		createSample, validateOnly                          bool
 	)
 
 	flag.StringVar(&configFileLocation, "config", "",
@@ -92,16 +116,16 @@ func New(log *logger.Log) (*Config, error) {
 		fmt.Sprintf("Path to storage file. Defaults to '%s'.", storageFileDefaultLocation))
 
 	flag.BoolVar(&createSample, "create", false, `Creates a sample config file.`)
+	flag.BoolVar(&validateOnly, "validate", false, "Check the config without starting mynews or reading state.")
 	flag.StringVar(&importOPML, "import-opml", "", "Path to an OPML file to import feeds from into a new config.")
 	flag.Parse()
 
-	if configFileLocation == "" {
-		configFileLocation = os.ExpandEnv(configFileDefaultLocation)
-
-		if e := os.Getenv(configFilePathEnvironmentVariable); e != "" {
-			configFileLocation = e
-		}
+	if conflictingModes(createSample, validateOnly, importOPML) {
+		return nil, errMode
 	}
+
+	configFileLocation = cmp.Or(configFileLocation, os.Getenv(configFilePathEnvironmentVariable),
+		os.ExpandEnv(configFileDefaultLocation))
 
 	if createSample {
 		err := createSampleFile(configFileLocation)
@@ -130,5 +154,27 @@ func New(log *logger.Log) (*Config, error) {
 		return nil, fmt.Errorf("parsing config from file: %w", err)
 	}
 
+	if validateOnly {
+		log.Info("Configuration is valid")
+
+		return nil, ErrValidated
+	}
+
 	return config, nil
+}
+
+// PrepareStorage proves we can replace a snapshot before starting any delivery.
+// Only write after recovery: a corrupt or unreadable store must not be reset.
+func (c *Config) PrepareStorage(log *logger.Log) error {
+	err := c.Store.RecoverFromFile(c.StorageFilePath, log, c.Apps[0].Broadcast.Name())
+	if err != nil {
+		return fmt.Errorf("recovering storage: %w", err)
+	}
+
+	err = c.Store.DumpToFile(c.StorageFilePath)
+	if err != nil {
+		return fmt.Errorf("saving initial snapshot: %w", err)
+	}
+
+	return nil
 }

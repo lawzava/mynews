@@ -1,6 +1,7 @@
 package broadcast
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,10 +13,15 @@ func NewStdOutClient() *StdOut {
 	return &StdOut{}
 }
 
-func (s StdOut) Send(message Story) error {
+func (s StdOut) Send(ctx context.Context, message Story) error {
+	err := ctx.Err()
+	if err != nil {
+		return fmt.Errorf("broadcasting to stdout: %w", err)
+	}
+
 	res, err := json.Marshal(message)
 	if err != nil {
-		return fmt.Errorf("marshaling message to JSON failed: %w", err)
+		return &PermanentError{Err: fmt.Errorf("marshaling message to JSON failed: %w", err)}
 	}
 
 	_, err = fmt.Fprintln(os.Stdout, string(res))

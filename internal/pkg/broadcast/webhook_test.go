@@ -58,7 +58,7 @@ func TestDiscordSendPayload(t *testing.T) {
 		t.Fatalf("new discord client: %v", err)
 	}
 
-	err = client.Send(sampleStory())
+	err = client.Send(t.Context(), sampleStory())
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestSlackSendPayload(t *testing.T) {
 		t.Fatalf("new slack client: %v", err)
 	}
 
-	err = client.Send(sampleStory())
+	err = client.Send(t.Context(), sampleStory())
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestWebhookSendPayloadIsRawStory(t *testing.T) {
 		t.Fatalf("new webhook client: %v", err)
 	}
 
-	err = client.Send(sampleStory())
+	err = client.Send(t.Context(), sampleStory())
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestWebhookNon2xxIsError(t *testing.T) {
 		t.Fatalf("new webhook client: %v", err)
 	}
 
-	err = client.Send(sampleStory())
+	err = client.Send(t.Context(), sampleStory())
 	if err == nil {
 		t.Error("expected an error on a 500 response, got nil")
 	}

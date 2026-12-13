@@ -1,26 +1,19 @@
 package broadcast
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"mynews/internal/pkg/validate"
-	"net/http"
-	"time"
 )
 
 const (
-	webhookTimeout          = 30 * time.Second
 	maxWebhookResponseBytes = 1 << 20 // 1 MiB is ample for a webhook ack
 	nameHashLen             = 12
 )
-
-var errWebhookBadStatus = errors.New("webhook returned a non-2xx status")
 
 // webhookSender holds the shared state and transport for webhook-style targets.
 type webhookSender struct {
@@ -54,8 +47,8 @@ func NewDiscordClient(webhookURL string) (*Discord, error) {
 	return &Discord{sender}, nil
 }
 
-func (d *Discord) Send(message Story) error {
-	return postJSON(d.url, map[string]string{"content": formatStoryText(message)})
+func (d *Discord) Send(ctx context.Context, message Story) error {
+	return postJSON(ctx, d.url, map[string]string{"content": formatStoryText(message)})
 }
 
 // Slack posts stories to a Slack channel via an incoming webhook URL.
@@ -73,8 +66,8 @@ func NewSlackClient(webhookURL string) (*Slack, error) {
 	return &Slack{sender}, nil
 }
 
-func (s *Slack) Send(message Story) error {
-	return postJSON(s.url, map[string]string{"text": formatStoryText(message)})
+func (s *Slack) Send(ctx context.Context, message Story) error {
+	return postJSON(ctx, s.url, map[string]string{"text": formatStoryText(message)})
 }
 
 // Webhook posts the raw Story JSON to a user-supplied URL for custom automation.
@@ -92,8 +85,8 @@ func NewWebhookClient(webhookURL string) (*Webhook, error) {
 	return &Webhook{sender}, nil
 }
 
-func (w *Webhook) Send(message Story) error {
-	return postJSON(w.url, message)
+func (w *Webhook) Send(ctx context.Context, message Story) error {
+	return postJSON(ctx, w.url, message)
 }
 
 // formatStoryText renders a story as a plain-text message suitable for chat
@@ -122,23 +115,13 @@ func targetName(prefix, secret string) string {
 
 // postJSON marshals payload as JSON and POSTs it to url, returning an error on a
 // transport failure or any non-2xx response.
-func postJSON(url string, payload any) error {
+func postJSON(ctx context.Context, url string, payload any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshaling webhook payload: %w", err)
+		return &PermanentError{Err: fmt.Errorf("marshaling webhook payload: %w", err)}
 	}
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("building webhook request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-
-	//nolint:exhaustruct // only the timeout matters here
-	client := &http.Client{Timeout: webhookTimeout}
-
-	resp, err := client.Do(req)
+	resp, err := post(ctx, url, body)
 	if err != nil {
 		return fmt.Errorf("executing webhook request: %w", err)
 	}
@@ -148,10 +131,6 @@ func postJSON(url string, payload any) error {
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebhookResponseBytes))
 	if err != nil {
 		return fmt.Errorf("reading webhook response: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%w: status %d", errWebhookBadStatus, resp.StatusCode)
 	}
 
 	return nil

@@ -2,26 +2,60 @@ package scorer
 
 import (
 	"context"
+	"regexp"
 	"strings"
 )
+
+// Keep technical names like .NET, Node.js, C++ and C# intact. Hyphens and
+// slashes separate terms, so "AI-powered" and "AI/ML" both contain "AI".
+var (
+	keywordRe = regexp.MustCompile(`\.?[\pL\pM\pN_]+(?:\.[\pL\pM\pN_]+)*(?:(?:\+\+|#)[\pL\pM\pN_]*)?`)
+	pluralRe  = regexp.MustCompile(`^[a-z]{2,}[a-hj-rtv-z]s$`)
+	cppRe     = regexp.MustCompile(`^c\+\+\d+$`)
+)
+
+func keywordTokens(text string) []string {
+	terms := keywordRe.FindAllString(strings.ToLower(text), -1)
+	for index, term := range terms {
+		if term != ".net" {
+			term = strings.TrimPrefix(term, ".")
+		}
+
+		// Fold only a simple final s on English words of at least four
+		// letters. Leave short names and endings like ss, is and us alone.
+		if pluralRe.MatchString(term) && !isStopWord(term) && !isStopWord(strings.TrimSuffix(term, "s")) {
+			term = strings.TrimSuffix(term, "s")
+		}
+
+		terms[index] = term
+	}
+
+	return terms
+}
 
 // KeywordScorer scores stories using simple keyword matching against interests.
 // This is a minimal fallback when embedding models are not desired.
 type KeywordScorer struct {
-	interests []string
-	keywords  map[string][]string // interest -> extracted keywords
+	interests []keywordInterest
+}
+
+type keywordInterest struct {
+	text  string
+	terms []string
 }
 
 // NewKeywordScorer creates a keyword-based scorer.
 func NewKeywordScorer(cfg Config) (*KeywordScorer, error) {
 	keywordScorer := &KeywordScorer{
-		interests: cfg.Interests,
-		keywords:  make(map[string][]string),
+		interests: make([]keywordInterest, 0, len(cfg.Interests)),
 	}
 
 	// Extract keywords from each interest phrase
 	for _, interest := range cfg.Interests {
-		keywordScorer.keywords[interest] = extractKeywords(interest)
+		keywordScorer.interests = append(keywordScorer.interests, keywordInterest{
+			text:  interest,
+			terms: extractKeywords(interest),
+		})
 	}
 
 	return keywordScorer, nil
@@ -29,25 +63,31 @@ func NewKeywordScorer(cfg Config) (*KeywordScorer, error) {
 
 // Score computes a relevance score based on keyword matching.
 func (k *KeywordScorer) Score(_ context.Context, title string) (Score, error) {
-	titleLower := strings.ToLower(title)
+	titleTerms := make(map[string]bool)
+	for _, term := range keywordTokens(title) {
+		titleTerms[term] = true
+		if cppRe.MatchString(term) {
+			titleTerms["c++"] = true
+		}
+	}
 
 	maxScore := 0.0
 	bestMatch := ""
 
-	for interest, keywords := range k.keywords {
+	for _, interest := range k.interests {
 		matchCount := 0
 
-		for _, kw := range keywords {
-			if strings.Contains(titleLower, kw) {
+		for _, term := range interest.terms {
+			if titleTerms[term] {
 				matchCount++
 			}
 		}
 
-		if len(keywords) > 0 {
-			score := float64(matchCount) / float64(len(keywords))
+		if matchCount > 0 {
+			score := float64(matchCount) / float64(len(interest.terms))
 			if score > maxScore {
 				maxScore = score
-				bestMatch = interest
+				bestMatch = interest.text
 			}
 		}
 	}
@@ -89,41 +129,36 @@ func (k *KeywordScorer) Close() error {
 	return nil
 }
 
+func isStopWord(word string) bool {
+	switch word {
+	case "as", "it", "if", "i", "this", "that", "a", "an", "the", "and", "or",
+		"of", "in", "to", "for", "with", "on", "at", "by", "from", "is",
+		"are", "was", "were", "be", "been", "being", "have", "has", "had", "do",
+		"does", "did", "will", "would", "could", "should", "may", "might", "must", "shall",
+		"about", "into", "through", "during", "before", "after", "above", "below",
+		"between", "under", "again", "further", "then", "once", "here", "there", "when",
+		"where", "why", "how", "all", "each", "few", "more", "most", "other", "some",
+		"such", "no", "nor", "not", "only", "own", "same", "so", "than", "too",
+		"very", "just", "also", "now", "new":
+		return true
+	default:
+		return false
+	}
+}
+
 // extractKeywords extracts meaningful keywords from an interest phrase.
 func extractKeywords(phrase string) []string {
-	// Common stop words to filter out
-	stopWords := map[string]bool{
-		"a": true, "an": true, "the": true, "and": true, "or": true,
-		"of": true, "in": true, "to": true, "for": true, "with": true,
-		"on": true, "at": true, "by": true, "from": true, "is": true,
-		"are": true, "was": true, "were": true, "be": true, "been": true,
-		"being": true, "have": true, "has": true, "had": true, "do": true,
-		"does": true, "did": true, "will": true, "would": true, "could": true,
-		"should": true, "may": true, "might": true, "must": true, "shall": true,
-		"about": true, "into": true, "through": true, "during": true,
-		"before": true, "after": true, "above": true, "below": true,
-		"between": true, "under": true, "again": true, "further": true,
-		"then": true, "once": true, "here": true, "there": true, "when": true,
-		"where": true, "why": true, "how": true, "all": true, "each": true,
-		"few": true, "more": true, "most": true, "other": true, "some": true,
-		"such": true, "no": true, "nor": true, "not": true, "only": true,
-		"own": true, "same": true, "so": true, "than": true, "too": true,
-		"very": true, "just": true, "also": true, "now": true, "new": true,
-	}
-
-	words := strings.Fields(strings.ToLower(phrase))
+	words := keywordTokens(phrase)
 	keywords := make([]string, 0, len(words))
+	seen := make(map[string]bool)
 
 	for _, word := range words {
-		// Clean punctuation
-		word = strings.Trim(word, ".,!?;:'\"()-")
-
-		// Skip short words and stop words
-		if len(word) < 3 || stopWords[word] {
+		if isStopWord(word) || seen[word] {
 			continue
 		}
 
 		keywords = append(keywords, word)
+		seen[word] = true
 	}
 
 	return keywords

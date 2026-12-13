@@ -3,12 +3,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    command: mynews -config /etc/config.json
+    command: mynews -config /etc/config.json -storage /var/lib/mynews/data.json
     restart: always
     volumes:
       - type: bind
         source: ./config.json
         target: /etc/config.json
       - type: bind
-        source: ./data.json
-        target: /var/data.json
+        source: ./data
+        target: /var/lib/mynews
+        bind:
+          create_host_path: true

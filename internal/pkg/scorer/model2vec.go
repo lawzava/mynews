@@ -30,6 +30,7 @@ const (
 
 var (
 	errHiddenDimMismatch       = errors.New("config hidden_dim does not match embedding dim")
+	errVocabIDOutOfRange       = errors.New("tokenizer vocabulary ID outside embedding matrix")
 	errUnexpectedDownloadState = errors.New("unexpected model download status")
 	errModelFileTooLarge       = errors.New("model file exceeds size limit")
 )
@@ -67,6 +68,10 @@ func loadModel2Vec(ctx context.Context, cfg model2VecLoadConfig) (*model2Vec, er
 		return nil, err
 	}
 
+	return loadLocalModel2Vec(cacheDir)
+}
+
+func loadLocalModel2Vec(cacheDir string) (*model2Vec, error) {
 	modelConfig, err := loadModel2VecConfig(filepath.Join(cacheDir, configFileName))
 	if err != nil {
 		return nil, err
@@ -86,12 +91,27 @@ func loadModel2Vec(ctx context.Context, cfg model2VecLoadConfig) (*model2Vec, er
 		return nil, err
 	}
 
+	err = validateVocab(tokenizer.vocab, matrix.vocabSize)
+	if err != nil {
+		return nil, err
+	}
+
 	return &model2Vec{
 		tokenizer: tokenizer,
 		matrix:    matrix,
 		normalize: modelConfig.Normalize,
 		dim:       matrix.dim,
 	}, nil
+}
+
+func validateVocab(vocab map[string]int, rows int) error {
+	for term, id := range vocab {
+		if id < 0 || id >= rows {
+			return fmt.Errorf("%w: %q has ID %d for %d rows", errVocabIDOutOfRange, term, id, rows)
+		}
+	}
+
+	return nil
 }
 
 // sanitizeModelName makes a HuggingFace model id safe to use as a directory

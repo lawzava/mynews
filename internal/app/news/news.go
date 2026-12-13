@@ -2,11 +2,14 @@ package news
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"mynews/internal/pkg/article"
 	"mynews/internal/pkg/config"
 	"mynews/internal/pkg/hackernews"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/metrics"
+	"mynews/internal/pkg/parser"
 	"mynews/internal/pkg/scorer"
 	"path/filepath"
 )
@@ -23,10 +26,22 @@ type News struct {
 	digests          []*digest
 	metrics          *metrics.Metrics
 	hackerNewsClient hackerNewsScoreClient
+	state            snapshot
+	persistErr       error
+	cache            *parser.Cache
+	plan             feedPlan
+	scores           recent[int]
+	summaries        recent[string]
+	fetchArticle     func(context.Context, string) (string, error)
 }
 
 // New creates a new News instance with optional scoring.
 func New(cfg *config.Config, met *metrics.Metrics, log *logger.Log) (News, error) {
+	state, err := loadSnapshot(cfg.StorageFilePath)
+	if err != nil {
+		return News{}, err
+	}
+
 	newsInstance := News{
 		cfg:              cfg,
 		scorer:           nil,
@@ -34,7 +49,16 @@ func New(cfg *config.Config, met *metrics.Metrics, log *logger.Log) (News, error
 		digests:          buildDigests(cfg),
 		metrics:          met,
 		hackerNewsClient: hackernews.NewClient(),
+		state:            state,
+		persistErr:       nil,
+		cache:            nil,
+		plan:             feedPlan{urls: nil, routes: nil},
+		scores:           recent[int]{values: nil, keys: nil, next: 0},
+		summaries:        recent[string]{values: nil, keys: nil, next: 0},
+		fetchArticle:     article.FetchText,
 	}
+	newsInstance.restoreQueues()
+	newsInstance.observeDepth()
 
 	if cfg.Scoring != nil && cfg.Scoring.Enabled {
 		modelDir := cfg.Scoring.ModelDir
@@ -81,14 +105,16 @@ func New(cfg *config.Config, met *metrics.Metrics, log *logger.Log) (News, error
 	return newsInstance, nil
 }
 
-// Close releases resources held by News.
+// Close checkpoints delivery and dedup state after polling stops, then releases
+// the scorer even when persistence failed.
 func (n *News) Close() error {
+	err := n.checkpoint()
 	if n.scorer != nil {
 		closeErr := n.scorer.Close()
 		if closeErr != nil {
-			return fmt.Errorf("failed to close scorer: %w", closeErr)
+			return errors.Join(err, fmt.Errorf("failed to close scorer: %w", closeErr))
 		}
 	}
 
-	return nil
+	return err
 }

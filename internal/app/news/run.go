@@ -2,7 +2,6 @@ package news
 
 import (
 	"context"
-	"fmt"
 	"mynews/internal/pkg/config"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/parser"
@@ -21,124 +20,189 @@ const (
 // Run polls every configured feed in a loop until ctx is canceled, returning
 // nil on a clean shutdown.
 func (n *News) Run(ctx context.Context, log *logger.Log) error {
-	for {
-		for idx := range n.cfg.Apps {
-			n.parseApp(ctx, n.cfg.Apps[idx], n.digests[idx], log)
-		}
-
-		n.flushDigests(ctx, log)
-
-		n.metrics.CycleCompleted()
-
-		n.cfg.Store.CleanupAllBefore(time.Now().Add(-storageRetention))
-
-		// Flush after each cycle so an unexpected exit loses at most one cycle of
-		// dedup state rather than everything since startup.
-		err := n.cfg.Store.DumpToFile(n.cfg.StorageFilePath)
+	for ctx.Err() == nil {
+		err := n.poll(ctx, log)
 		if err != nil {
-			log.WarnErr("flushing storage to disk", err)
+			return err
 		}
 
 		if !sleep(ctx, n.cfg.SleepDurationBetweenFeedParsing) {
-			return nil
+			break
 		}
 	}
+
+	return nil
 }
 
-// flushDigests emits any due digests, recording each story as sent only after a
-// successful broadcast so a failed or interrupted flush is retried next cycle.
+func (n *News) poll(ctx context.Context, log *logger.Log) error {
+	start := time.Now()
+	// Seal overdue windows before new candidates can displace old winners.
+	n.flushDigests(ctx, log)
+
+	if n.persistErr != nil || ctx.Err() != nil {
+		return n.persistErr
+	}
+
+	latest := n.pollFeeds(ctx, log)
+	if n.persistErr != nil || ctx.Err() != nil {
+		return n.persistErr
+	}
+
+	n.cfg.Store.CleanupAllBefore(time.Now().Add(-storageRetention))
+
+	err := n.checkpoint()
+	if err == nil && ctx.Err() == nil {
+		n.metrics.CycleCompleted(start, latest)
+	}
+
+	return err
+}
+
+// Flush even when all sources failed or the target no longer uses digests.
 func (n *News) flushDigests(ctx context.Context, log *logger.Log) {
-	now := time.Now()
-
-	for idx := range n.digests {
-		dig := n.digests[idx]
-		if dig == nil {
-			continue
+	for idx, dig := range n.digests {
+		if ctx.Err() != nil || n.persistErr != nil {
+			return
 		}
 
-		entries := dig.drainIfDue(now)
-		for idx := range entries {
-			err := dig.target.Send(entries[idx].story)
-			if err != nil {
-				log.WarnErr("broadcasting digest story", err)
-				dig.add(&entries[idx]) // requeue for the next flush instead of dropping
-
-				continue
-			}
-
-			err = n.markSent(dig.target, entries[idx].storyID)
-			if err != nil {
-				log.WarnErr("registering digest story as sent", err)
-			}
-
-			if !sleep(ctx, n.cfg.SleepDurationBetweenBroadcasts) {
-				return
-			}
+		if dig != nil {
+			n.flushTarget(ctx, dig.target, dig, log)
+		} else {
+			n.flushTarget(ctx, n.cfg.Apps[idx].Broadcast, nil, log)
 		}
 	}
 }
 
-// parseApp fetches every source concurrently, then broadcasts results in source
-// order (preserving the global broadcast throttle). Dedup keys are retained for
-// storageRetention after they were last seen (see Run), never pruned per cycle:
-// a story that drops out of one fetch and reappears must not be re-broadcast.
-func (n *News) parseApp(ctx context.Context, app config.App, dig *digest, log *logger.Log) {
-	for _, result := range fetchSources(ctx, app.Sources) {
-		if result.source == nil {
-			continue // fetch skipped because shutdown began
+type subscription struct {
+	app    int
+	source *config.Source
+}
+
+type fetchResult struct {
+	address string
+	feed    parser.Result
+	err     error
+	at      time.Time
+}
+
+type feedPlan struct {
+	urls   []string
+	routes map[string][]subscription
+}
+
+func (n *News) subscriptions() feedPlan {
+	plan := feedPlan{urls: nil, routes: make(map[string][]subscription)}
+
+	for idx, app := range n.cfg.Apps {
+		for _, source := range app.Sources {
+			if plan.routes[source.URL] == nil {
+				plan.urls = append(plan.urls, source.URL)
+			}
+
+			plan.routes[source.URL] = append(plan.routes[source.URL], subscription{app: idx, source: source})
+		}
+	}
+
+	return plan
+}
+
+// Only feeds run concurrently. Score and summarize on the queue owner: at
+// most one enrichment request in flight, with article fetches only at send time.
+func (n *News) pollFeeds(ctx context.Context, log *logger.Log) time.Time {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	if n.cache == nil {
+		n.plan = n.subscriptions()
+		n.cache = parser.NewCache(n.plan.urls)
+
+		for _, address := range n.plan.urls {
+			n.metrics.Source(address, time.Time{})
+		}
+	}
+
+	var latest time.Time
+
+	for result := range n.fetchSources(ctx, n.plan.urls) {
+		if ctx.Err() != nil {
+			continue // join all workers before returning, including on storage errors
 		}
 
 		if result.err != nil {
 			n.metrics.ParseError()
-
-			log.WarnErr(fmt.Sprintf("parsing feed of source '%s'", result.source.URL), result.err)
+			log.WarnErr("parsing feed", result.err)
 
 			continue
 		}
 
-		n.metrics.FeedParsed()
+		n.metrics.Source(result.address, result.at)
 
-		err := n.broadcastFeed(ctx, app.Broadcast, dig, result.items, result.source, log)
+		if !result.feed.NotModified {
+			n.metrics.InvalidDates.Add(int64(result.feed.Skipped))
+		}
+
+		if result.at.After(latest) {
+			latest = result.at
+		}
+
+		n.dispatch(ctx, n.plan.routes[result.address], result.feed.Items, log)
+
+		if n.persistErr != nil {
+			cancel()
+		}
+	}
+
+	return latest
+}
+
+func (n *News) dispatch(ctx context.Context, routes []subscription, items []parser.Item, log *logger.Log) {
+	for _, route := range routes {
+		if n.persistErr != nil || ctx.Err() != nil {
+			return
+		}
+
+		target := n.cfg.Apps[route.app].Broadcast
+
+		err := n.broadcastFeed(ctx, target, n.digests[route.app], items, route.source, log)
 		if err != nil {
-			log.WarnErr(fmt.Sprintf("broadcasting items for source '%s'", result.source.URL), err)
+			log.WarnErr("broadcasting items to "+target.Name(), err)
 		}
 	}
 }
 
-type fetchResult struct {
-	source *config.Source
-	items  []parser.Item
-	err    error
-}
-
-// fetchSources fetches every source concurrently with bounded parallelism so a
-// single slow feed cannot stall the others, returning results in source order.
-func fetchSources(ctx context.Context, sources []*config.Source) []fetchResult {
-	results := make([]fetchResult, len(sources))
-
-	var waitGroup sync.WaitGroup
-
-	semaphore := make(chan struct{}, maxConcurrentFetches)
-
-	for idx, source := range sources {
-		if ctx.Err() != nil {
-			break
-		}
-
-		waitGroup.Add(1)
-
-		semaphore <- struct{}{}
-
-		go func() {
-			defer waitGroup.Done()
-			defer func() { <-semaphore }()
-
-			items, err := parser.ParseURL(ctx, source.URL)
-			results[idx] = fetchResult{source: source, items: items, err: err}
-		}()
+func (n *News) fetchSources(ctx context.Context, urls []string) <-chan fetchResult {
+	jobs := make(chan string, len(urls))
+	for _, address := range urls {
+		jobs <- address
 	}
 
-	waitGroup.Wait()
+	close(jobs)
+
+	var workers sync.WaitGroup
+
+	results := make(chan fetchResult)
+
+	for range min(len(urls), maxConcurrentFetches) {
+		workers.Go(func() {
+			for address := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+
+				feed, err := n.cache.Fetch(ctx, address)
+				select {
+				case results <- fetchResult{address: address, feed: feed, err: err, at: time.Now()}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		})
+	}
+
+	go func() {
+		workers.Wait()
+		close(results)
+	}()
 
 	return results
 }

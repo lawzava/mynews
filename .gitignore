@@ -37,3 +37,5 @@ removeme*
 # Local test files
 /config.json
 /data.json
+/data.json.delivery.json
+/data/

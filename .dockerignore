@@ -1,0 +1,10 @@
+.git
+.env
+.claude
+.megapowers
+.remember
+bin
+config.json
+data.json
+data.json.delivery.json
+data

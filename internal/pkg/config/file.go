@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mynews/internal/pkg/broadcast"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/storage"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -29,7 +31,9 @@ type fileStructure struct {
 
 	Elements []fileStructureElement `json:"apps"`
 
-	Scoring *fileStructureScoring `json:"scoring,omitempty"`
+	Scoring               *fileStructureScoring `json:"scoring,omitempty"`
+	ScoringErrorPolicy    ErrorPolicy           `json:"scoringErrorPolicy,omitempty"`
+	HackerNewsErrorPolicy ErrorPolicy           `json:"hackerNewsErrorPolicy,omitempty"`
 
 	// Used for backwards compatibility reasons
 	// Deprecated: will be removed in v2
@@ -77,6 +81,7 @@ type fileStructureSource struct {
 	IgnoreStoriesBefore  string   `json:"ignoreStoriesBefore,omitempty"`
 	MustIncludeAnyOf     []string `json:"mustIncludeAnyOf,omitempty"`
 	MustExcludeAnyOf     []string `json:"mustExcludeAnyOf,omitempty"`
+	ExtraTrackingParams  []string `json:"extraTrackingParams,omitempty"`
 	MatchKeywordsAsWords bool     `json:"matchKeywordsAsWords,omitempty"`
 	MatchKeywordsOrScore bool     `json:"matchKeywordsOrScore,omitempty"`
 	StatusPage           bool     `json:"statusPage,omitempty"`
@@ -103,59 +108,48 @@ func fromFile(configFilePath, storageFilePath string, log *logger.Log) (*Config,
 	var file fileStructure
 
 	jsonParser := json.NewDecoder(configFile)
+	jsonParser.DisallowUnknownFields()
 
 	err = jsonParser.Decode(&file)
 	if err != nil {
-		return nil, fmt.Errorf("decoding config file (legacy): %w", err)
+		return nil, fmt.Errorf("decoding config file: %w", err)
+	}
+
+	if !errors.Is(jsonParser.Decode(new(any)), io.EOF) {
+		return nil, fmt.Errorf("%w: trailing data", errInvalidConfig)
 	}
 
 	return file.toConfig(storageFilePath, log)
 }
 
-// durationOr returns fallback when value is empty or "0", the parsed duration
-// otherwise. An invalid value warns and falls back rather than failing the load.
-func durationOr(value string, fallback time.Duration, log *logger.Log) time.Duration {
+func durationOr(value string, fallback time.Duration) (time.Duration, error) {
 	if value == "" {
-		return fallback
+		return fallback, nil
 	}
 
 	duration, err := time.ParseDuration(value)
-	if err != nil {
-		log.WarnErr("invalid duration in config, using default", err)
-
-		return fallback
+	if err != nil || duration <= 0 {
+		return 0, fmt.Errorf("%w: expected a positive duration, got %q", errInvalidConfig, value)
 	}
 
-	if duration <= 0 {
-		return fallback // zero or negative would busy-loop the runner
-	}
-
-	return duration
+	return duration, nil
 }
 
-// parseIgnoreBefore resolves a source's cutoff. An empty value uses the default
-// window; otherwise it accepts an RFC3339 timestamp or a duration ("24h") before
-// now. A non-empty but unparseable value warns and falls back to the default.
-func parseIgnoreBefore(value string, log *logger.Log) time.Time {
+// Keep relative windows relative: a daemon can run for much longer than one window.
+func parseIgnoreBefore(value string) (time.Time, time.Duration, error) {
 	value = strings.TrimSpace(value)
-	if value == "" {
-		return time.Now().UTC().Add(-defaultIgnoreStoriesBefore)
-	}
 
 	timestamp, err := time.Parse(time.RFC3339, value)
 	if err == nil {
-		return timestamp
+		return timestamp, 0, nil
 	}
 
-	duration, err := time.ParseDuration(value)
-	if err == nil {
-		return time.Now().UTC().Add(-duration)
+	window, err := durationOr(value, defaultIgnoreStoriesBefore)
+	if err != nil {
+		return time.Time{}, 0, fmt.Errorf("ignoreStoriesBefore must be RFC3339 or a duration: %w", err)
 	}
 
-	log.WarnErr("invalid ignoreStoriesBefore, using default window",
-		fmt.Errorf("value %q is neither an RFC3339 time nor a duration", value)) //nolint:err113 // contextual
-
-	return time.Now().UTC().Add(-defaultIgnoreStoriesBefore)
+	return time.Time{}, window, nil
 }
 
 // resolveStorageFilePath picks the storage path from the config, then the CLI
@@ -182,24 +176,29 @@ func (f *fileStructure) toConfig(storageFilePath string, log *logger.Log) (*Conf
 		err    error
 	)
 
-	config.SleepDurationBetweenFeedParsing = durationOr(f.SleepDurationBetweenFeedParsing, defaultFeedParsingInterval, log)
-	config.SleepDurationBetweenBroadcasts = durationOr(f.SleepDurationBetweenBroadcasts, defaultBroadcastInterval, log)
+	err = f.validate()
+	if err != nil {
+		return nil, err
+	}
+
+	config.SleepDurationBetweenFeedParsing, err = durationOr(f.SleepDurationBetweenFeedParsing, defaultFeedParsingInterval)
+	if err != nil {
+		return nil, fmt.Errorf("sleepDurationBetweenFeedParsing: %w", err)
+	}
+
+	config.SleepDurationBetweenBroadcasts, err = durationOr(f.SleepDurationBetweenBroadcasts, defaultBroadcastInterval)
+	if err != nil {
+		return nil, fmt.Errorf("sleepDurationBetweenBroadcasts: %w", err)
+	}
 
 	config.Store = storage.New()
+	config.ScoringErrorPolicy = f.ScoringErrorPolicy
+	config.HackerNewsErrorPolicy = f.HackerNewsErrorPolicy
 	config.MetricsAddr = f.MetricsAddr
 	config.StorageFilePath = resolveStorageFilePath(f.StorageFilePath, storageFilePath)
 
 	if len(f.Elements) == 0 {
-		f.Elements = append(f.Elements, fileStructureElement{
-			BroadcastType:       f.LegacyBroadcastType,
-			TelegramBotAPIToken: f.LegacyTelegramBotAPIToken,
-			TelegramChatID:      f.LegacyTelegramChatID,
-			DiscordWebhookURL:   "",
-			SlackWebhookURL:     "",
-			WebhookURL:          "",
-			Digest:              nil,
-			Sources:             f.LegacySources,
-		})
+		f.Elements = []fileStructureElement{f.legacyElement()}
 	}
 
 	seenBroadcasts := make(map[string]bool, len(f.Elements))
@@ -207,9 +206,9 @@ func (f *fileStructure) toConfig(storageFilePath string, log *logger.Log) (*Conf
 	for idx := range f.Elements {
 		var elementConfig App
 
-		elementConfig, err = f.Elements[idx].prepareConfigElement(log)
+		elementConfig, err = f.Elements[idx].prepareConfigElement(f.Scoring, log)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse config element: %w", err)
+			return nil, fmt.Errorf("apps[%d]: %w", idx, err)
 		}
 
 		// Apps share dedup/cleanup state per broadcast target, so two apps with
@@ -224,18 +223,27 @@ func (f *fileStructure) toConfig(storageFilePath string, log *logger.Log) (*Conf
 		config.Apps = append(config.Apps, elementConfig)
 	}
 
-	if len(config.Apps) == 0 {
-		return &config, nil
-	}
+	config.Scoring = f.scoringConfig()
 
-	err = config.Store.RecoverFromFile(config.StorageFilePath, log, config.Apps[0].Broadcast.Name())
-	if err != nil {
-		return nil, fmt.Errorf("failed to recover data from file: %w", err)
-	}
+	return &config, nil
+}
 
-	// Parse scoring config
+func (f *fileStructure) legacyElement() fileStructureElement {
+	return fileStructureElement{
+		BroadcastType:       f.LegacyBroadcastType,
+		TelegramBotAPIToken: f.LegacyTelegramBotAPIToken,
+		TelegramChatID:      f.LegacyTelegramChatID,
+		DiscordWebhookURL:   "",
+		SlackWebhookURL:     "",
+		WebhookURL:          "",
+		Digest:              nil,
+		Sources:             f.LegacySources,
+	}
+}
+
+func (f *fileStructure) scoringConfig() *ScoringConfig {
 	if f.Scoring != nil && f.Scoring.Enabled {
-		config.Scoring = &ScoringConfig{
+		return &ScoringConfig{
 			Enabled:           f.Scoring.Enabled,
 			Provider:          f.Scoring.Provider,
 			Interests:         f.Scoring.Interests,
@@ -246,7 +254,7 @@ func (f *fileStructure) toConfig(storageFilePath string, log *logger.Log) (*Conf
 		}
 	}
 
-	return &config, nil
+	return nil
 }
 
 // createSampleFile writes a minimal starter config that relies on defaults: feed
@@ -259,6 +267,7 @@ func createSampleFile(filePath string) error {
 			IgnoreStoriesBefore:  "",
 			MustIncludeAnyOf:     []string{"linux", "golang"},
 			MustExcludeAnyOf:     nil,
+			ExtraTrackingParams:  nil,
 			MatchKeywordsAsWords: false,
 			MatchKeywordsOrScore: false,
 			MinScore:             nil,
@@ -283,6 +292,8 @@ func leanFileStructure(sources []fileStructureSource) fileStructure {
 		MetricsAddr:                     "",
 		Elements:                        []fileStructureElement{stdoutElement(sources)},
 		Scoring:                         nil,
+		ScoringErrorPolicy:              "",
+		HackerNewsErrorPolicy:           "",
 		LegacyBroadcastType:             "",
 		LegacyTelegramBotAPIToken:       "",
 		LegacyTelegramChatID:            "",
@@ -307,53 +318,56 @@ func stdoutElement(sources []fileStructureSource) fileStructureElement {
 // writeConfigFile writes fileStruct as indented JSON to filePath, refusing to
 // clobber an existing file.
 func writeConfigFile(filePath string, fileStruct *fileStructure) error {
-	_, err := os.Stat(filePath) //nolint:gosec // path is the user-provided CLI config location
-	if err == nil {
-		return nil // config already exists; do not clobber it
+	const (
+		privateDir  = 0o700
+		privateFile = 0o600
+	)
+
+	filePath = filepath.Clean(filePath)
+
+	err := os.MkdirAll(filepath.Dir(filePath), privateDir)
+	if err != nil {
+		return fmt.Errorf("creating config directory: %w", err)
 	}
 
-	if !os.IsNotExist(err) {
-		return fmt.Errorf("checking config file: %w", err)
-	}
-
-	file, err := os.Create(filePath) //nolint:gosec // path is the user-provided CLI config location
+	file, err := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, privateFile)
 	if err != nil {
 		return fmt.Errorf("initializing config file: %w", err)
 	}
-
-	defer func() { _ = file.Close() }()
 
 	jsonWriter := json.NewEncoder(file)
 	jsonWriter.SetIndent("", "	")
 
 	err = jsonWriter.Encode(fileStruct)
+	closeErr := file.Close()
+
 	if err != nil {
 		return fmt.Errorf("writing config: %w", err)
+	}
+
+	if closeErr != nil {
+		return fmt.Errorf("closing config: %w", closeErr)
 	}
 
 	return nil
 }
 
-func (fe *fileStructureElement) prepareConfigElement(log *logger.Log) (App, error) {
+func (fe *fileStructureElement) prepareConfigElement(scoring *fileStructureScoring, log *logger.Log) (App, error) {
 	var (
 		cfg App
 		err error
 	)
 
+	if len(fe.Sources) == 0 {
+		return App{}, fmt.Errorf("%w: sources must not be empty", errInvalidConfig)
+	}
+
 	cfg.Sources = make([]*Source, len(fe.Sources))
 
 	for sourceIdx := range fe.Sources {
-		cfg.Sources[sourceIdx] = &Source{
-			URL:                  fe.Sources[sourceIdx].URL,
-			IgnoreStoriesBefore:  parseIgnoreBefore(fe.Sources[sourceIdx].IgnoreStoriesBefore, log),
-			MustIncludeKeywords:  fe.Sources[sourceIdx].MustIncludeAnyOf,
-			MustExcludeKeywords:  fe.Sources[sourceIdx].MustExcludeAnyOf,
-			MatchKeywordsAsWords: fe.Sources[sourceIdx].MatchKeywordsAsWords,
-			MatchKeywordsOrScore: fe.Sources[sourceIdx].MatchKeywordsOrScore,
-			StatusPage:           fe.Sources[sourceIdx].StatusPage,
-			Interests:            fe.Sources[sourceIdx].Interests,
-			MinScore:             fe.Sources[sourceIdx].MinScore,
-			MinHackerNewsScore:   fe.Sources[sourceIdx].MinHackerNewsScore,
+		cfg.Sources[sourceIdx], err = fe.Sources[sourceIdx].source(scoring, log)
+		if err != nil {
+			return App{}, fmt.Errorf("sources[%d]: %w", sourceIdx, err)
 		}
 	}
 
@@ -383,14 +397,14 @@ func (fe *fileStructureElement) digestConfig() (*DigestConfig, error) {
 	}
 
 	if every <= 0 || fe.Digest.TopN <= 0 {
-		return nil, nil //nolint:nilnil // incomplete digest config disables it
+		return nil, fmt.Errorf("%w: digest.every and digest.topN must be positive", errInvalidConfig)
 	}
 
 	return &DigestConfig{Every: every, TopN: fe.Digest.TopN}, nil
 }
 
 // broadcastClient builds the broadcast target for an element. The type is matched
-// case-insensitively; an unknown or empty type falls back to stdout.
+// case-insensitively; only an omitted type defaults to stdout.
 //
 //nolint:ireturn // factory deliberately returns the Broadcast impl selected by type
 func (fe *fileStructureElement) broadcastClient() (broadcast.Broadcast, error) {
@@ -399,17 +413,33 @@ func (fe *fileStructureElement) broadcastClient() (broadcast.Broadcast, error) {
 		err    error
 	)
 
-	switch strings.ToLower(fe.BroadcastType) {
+	const (
+		discord = "discord"
+		slack   = "slack"
+		webhook = "webhook"
+	)
+
+	kind := strings.ToLower(fe.BroadcastType)
+
+	webhooks := map[string]string{discord: fe.DiscordWebhookURL, slack: fe.SlackWebhookURL, webhook: fe.WebhookURL}
+	if endpoint, ok := webhooks[kind]; ok && !validHTTPURL(endpoint) {
+		return nil, fmt.Errorf("%w: invalid %s webhook URL", errInvalidConfig, kind)
+	}
+
+	switch kind {
 	case "telegram":
-		client, err = broadcast.NewTelegramClient(fe.TelegramBotAPIToken, fe.TelegramChatID)
-	case "discord":
+		client, err = broadcast.NewTelegramClient(
+			strings.TrimSpace(fe.TelegramBotAPIToken), strings.TrimSpace(fe.TelegramChatID))
+	case discord:
 		client, err = broadcast.NewDiscordClient(fe.DiscordWebhookURL)
-	case "slack":
+	case slack:
 		client, err = broadcast.NewSlackClient(fe.SlackWebhookURL)
-	case "webhook":
+	case webhook:
 		client, err = broadcast.NewWebhookClient(fe.WebhookURL)
-	default:
+	case "", stdoutBroadcastType:
 		return broadcast.NewStdOutClient(), nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported broadcastType %q", errInvalidConfig, fe.BroadcastType)
 	}
 
 	if err != nil {

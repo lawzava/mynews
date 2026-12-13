@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -52,20 +53,43 @@ func newClient() *http.Client {
 	}
 }
 
-func fromURL(ctx context.Context, client *http.Client, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+type feedResponse struct {
+	body         []byte
+	base         *url.URL
+	status       int
+	etag         string
+	lastModified string
+}
+
+func fromURL(ctx context.Context, client *http.Client, address string, previous *snapshot) (*feedResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build http request: %w", err)
 	}
 
 	req.Header.Set("User-Agent", "Mynews/1.0")
 
+	if previous != nil {
+		previous.setValidators(req.Header)
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to make request http request: %w", err)
+		return nil, fmt.Errorf("making feed request: %w", err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
+
+	response := &feedResponse{
+		status:       resp.StatusCode,
+		base:         resp.Request.URL,
+		etag:         resp.Header.Get("ETag"),
+		lastModified: resp.Header.Get("Last-Modified"),
+		body:         nil,
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		return response, nil
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("%w: %d", errBadResponseCode, resp.StatusCode)
@@ -80,5 +104,17 @@ func fromURL(ctx context.Context, client *http.Client, url string) ([]byte, erro
 		return nil, errFeedTooLarge
 	}
 
-	return body, nil
+	response.body = body
+
+	return response, nil
+}
+
+func (previous *snapshot) setValidators(header http.Header) {
+	if previous.etag != "" {
+		header.Set("If-None-Match", previous.etag)
+	}
+
+	if previous.lastModified != "" {
+		header.Set("If-Modified-Since", previous.lastModified)
+	}
 }

@@ -16,7 +16,10 @@ const (
 	maxTokenizerInputRunes = 20000 // hard cap so a giant title cannot stall scoring
 )
 
-var errUnkTokenMissing = errors.New("unk token missing from vocab")
+var (
+	errUnkTokenMissing      = errors.New("unk token missing from vocab")
+	errUnsupportedTokenizer = errors.New("unsupported tokenizer")
+)
 
 // latin1AccentFold maps the decomposable Latin-1 accented letters to their base
 // form, replicating BERT's strip_accents (NFD + drop combining marks) for the
@@ -55,11 +58,16 @@ type wordPieceTokenizer struct {
 }
 
 type tokenizerJSON struct {
-	Normalizer tokenizerNormalizerJSON `json:"normalizer"`
-	Model      tokenizerModelJSON      `json:"model"`
+	Normalizer   tokenizerNormalizerJSON `json:"normalizer"`
+	Model        tokenizerModelJSON      `json:"model"`
+	PreTokenizer struct {
+		Type string `json:"type"`
+	} `json:"pre_tokenizer"` //nolint:tagliatelle // HuggingFace schema
 }
 
 type tokenizerNormalizerJSON struct {
+	Type string `json:"type"`
+
 	Lowercase *bool `json:"lowercase"`
 
 	StripAccents *bool `json:"strip_accents"` //nolint:tagliatelle // HuggingFace tokenizer JSON uses snake_case.
@@ -71,11 +79,35 @@ type tokenizerNormalizerJSON struct {
 }
 
 type tokenizerModelJSON struct {
+	Type string `json:"type"`
+
+	Prefix *string `json:"continuing_subword_prefix"` //nolint:tagliatelle // HuggingFace schema
+
 	Vocab map[string]int `json:"vocab"`
 
 	UnkToken string `json:"unk_token"` //nolint:tagliatelle // HuggingFace tokenizer JSON uses snake_case.
 
 	MaxInputCharsPerWord int `json:"max_input_chars_per_word"` //nolint:tagliatelle // HF snake_case
+}
+
+func (parsed *tokenizerJSON) validate() error {
+	if kind := parsed.Model.Type; kind != "" && kind != "WordPiece" {
+		return fmt.Errorf("%w model: %q", errUnsupportedTokenizer, kind)
+	}
+
+	if prefix := parsed.Model.Prefix; prefix != nil && *prefix != wordPiecePrefix {
+		return fmt.Errorf("%w continuation prefix: %q", errUnsupportedTokenizer, *prefix)
+	}
+
+	if kind := parsed.Normalizer.Type; kind != "" && kind != "BertNormalizer" {
+		return fmt.Errorf("%w normalizer: %q", errUnsupportedTokenizer, kind)
+	}
+
+	if kind := parsed.PreTokenizer.Type; kind != "" && kind != "BertPreTokenizer" {
+		return fmt.Errorf("%w pre-tokenizer: %q", errUnsupportedTokenizer, kind)
+	}
+
+	return nil
 }
 
 func loadWordPieceTokenizer(tokenizerPath string) (*wordPieceTokenizer, error) {
@@ -89,6 +121,11 @@ func loadWordPieceTokenizer(tokenizerPath string) (*wordPieceTokenizer, error) {
 	err = json.Unmarshal(tokenizerBytes, &parsed)
 	if err != nil {
 		return nil, fmt.Errorf("parse tokenizer: %w", err)
+	}
+
+	err = parsed.validate()
+	if err != nil {
+		return nil, err
 	}
 
 	unkTokenID, ok := parsed.Model.Vocab[parsed.Model.UnkToken]

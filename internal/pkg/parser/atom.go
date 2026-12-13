@@ -1,65 +1,63 @@
 package parser
 
 import (
-	"encoding/xml"
-	"fmt"
-	"mynews/internal/pkg/timeparser"
-	"time"
+	"net/url"
+	"strings"
 )
 
-type atomFeed struct {
-	XMLName xml.Name   `xml:"http://www.w3.org/2005/Atom feed"`
-	Items   []atomItem `xml:"entry"`
-}
-
 type atomItem struct {
-	Title   string   `xml:"title"`
-	Updated string   `xml:"updated"`
-	Link    atomLink `xml:"link"`
-	Summary string   `xml:"summary"`
-	Content string   `xml:"content"`
-}
-
-// description returns the entry summary, falling back to its content body.
-func (a *atomItem) description() string {
-	if a.Summary != "" {
-		return a.Summary
-	}
-
-	return a.Content
+	ID        string     `xml:"id"`
+	Title     string     `xml:"title"`
+	Published string     `xml:"published"`
+	Updated   string     `xml:"updated"`
+	Links     []atomLink `xml:"link"`
+	Summary   string     `xml:"summary"`
+	Content   string     `xml:"content"`
 }
 
 type atomLink struct {
 	Href string `xml:"href,attr"`
+	Rel  string `xml:"rel,attr"`
+	Type string `xml:"type,attr"`
 }
 
-func parseAtom(body []byte) ([]Item, error) {
-	var feed atomFeed
+func (entry *atomItem) link() string {
+	const alternateIRI = "http://www.iana.org/assignments/relation/alternate"
 
-	err := xml.Unmarshal(body, &feed)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse Atom feed: %w", err)
-	}
+	var fallback string
 
-	items := make([]Item, len(feed.Items))
-
-	for itemIdx := range feed.Items {
-		items[itemIdx] = Item{
-			Title:             feed.Items[itemIdx].Title,
-			Link:              feed.Items[itemIdx].Link.Href,
-			CommentsURL:       "",
-			Description:       feed.Items[itemIdx].description(),
-			PublishedAt:       feed.Items[itemIdx].Updated,
-			PublishedAtParsed: time.Time{},
+	for _, link := range entry.Links {
+		if (link.Rel != "" && link.Rel != "alternate" && link.Rel != alternateIRI) ||
+			strings.TrimSpace(link.Href) == "" {
+			continue
 		}
 
-		publishedAtParsed, err := timeparser.ParseUTC(feed.Items[itemIdx].Updated)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse feed item publish date: %w", err)
+		mediaType, _, _ := strings.Cut(link.Type, ";")
+		switch strings.ToLower(strings.TrimSpace(mediaType)) {
+		case "text/html", "application/xhtml+xml":
+			return link.Href
+		case "":
+			fallback = link.Href
+		default:
+			if fallback == "" {
+				fallback = link.Href
+			}
 		}
-
-		items[itemIdx].PublishedAtParsed = publishedAtParsed
 	}
 
-	return items, nil
+	return fallback
+}
+
+func (entry *atomItem) item(base *url.URL) *Item {
+	description := entry.Summary
+	if description == "" {
+		description = entry.Content
+	}
+
+	return &Item{ //nolint:exhaustruct // no comments; dates set by Result.add
+		ID:          entry.ID,
+		Title:       entry.Title,
+		Link:        resolve(base, entry.link()),
+		Description: description,
+	}
 }

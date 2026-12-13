@@ -4,16 +4,17 @@
 package article
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"mynews/internal/pkg/safehttp"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 const (
@@ -23,15 +24,11 @@ const (
 
 var errBadResponseCode = errors.New("bad response code")
 
-var (
-	paragraphRe = regexp.MustCompile(`(?is)<p[^>]*>(.*?)</p>`)
-	tagRe       = regexp.MustCompile(`<[^>]+>`)
-)
+//nolint:gochecknoglobals // reuse the guarded transport and its connection pool
+var client = safehttp.Client(fetchTimeout)
 
 // FetchText downloads url and returns the concatenated text of its <p> elements.
 func FetchText(ctx context.Context, url string) (string, error) {
-	client := safehttp.Client(fetchTimeout)
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return "", fmt.Errorf("building article request: %w", err)
@@ -58,20 +55,42 @@ func FetchText(ctx context.Context, url string) (string, error) {
 	return extractText(body), nil
 }
 
-// extractText pulls the text out of every <p> element, dropping inner tags and
-// HTML entities and collapsing whitespace.
+// extractText keeps visible paragraph text, including inline formatting.
 func extractText(htmlBytes []byte) string {
-	var builder strings.Builder
-
-	for _, match := range paragraphRe.FindAllSubmatch(htmlBytes, -1) {
-		stripped := tagRe.ReplaceAll(match[1], []byte(" "))
-		text := strings.Join(strings.Fields(html.UnescapeString(string(stripped))), " ")
-
-		if text != "" {
-			builder.WriteString(text)
-			builder.WriteString(" ")
-		}
+	doc, err := html.Parse(bytes.NewReader(htmlBytes))
+	if err != nil {
+		return ""
 	}
 
-	return strings.TrimSpace(builder.String())
+	var builder strings.Builder
+
+	appendParagraphs(&builder, doc, false)
+
+	return strings.Join(strings.Fields(builder.String()), " ")
+}
+
+func appendParagraphs(builder *strings.Builder, node *html.Node, inParagraph bool) {
+	if node.Type == html.TextNode {
+		if inParagraph {
+			builder.WriteString(node.Data)
+		}
+
+		return
+	}
+
+	switch node.Data {
+	case "nav", "aside", "footer", "script", "style", "template", "noscript", "pre", "picture", "svg",
+		"button", "input", "label", "select", "textarea", "datalist", "output":
+		return
+	case "p":
+		inParagraph = true
+
+		builder.WriteByte(' ')
+	case "br":
+		builder.WriteByte(' ')
+	}
+
+	for child := range node.ChildNodes() {
+		appendParagraphs(builder, child, inParagraph)
+	}
 }

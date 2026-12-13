@@ -1,20 +1,16 @@
 package broadcast
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mynews/internal/pkg/validate"
-	"net/http"
 	"strings"
-	"time"
 )
 
 const (
-	telegramTimeout          = 30 * time.Second
 	maxTelegramResponseBytes = 1 << 20 // 1 MiB is ample for the Telegram API JSON response
 	telegramAPIBase          = "https://api.telegram.org"
 	telegramParseMode        = "MarkdownV2"
@@ -55,7 +51,7 @@ var (
 	errTelegramResponseTooLarge         = errors.New("Telegram API response exceeds size limit")
 )
 
-func (t Telegram) Send(message Story) error {
+func (t Telegram) Send(ctx context.Context, message Story) error {
 	//nolint:tagliatelle // required structure for telegram requests
 	type inlineKeyboard struct {
 		Text              string `json:"text"`
@@ -73,35 +69,32 @@ func (t Telegram) Send(message Story) error {
 
 	//nolint:tagliatelle // required structure for telegram requests
 	telegramMessage := struct {
-		ChatID      string      `json:"chat_id"`
-		ParseMode   string      `json:"parse_mode"`
-		Text        string      `json:"text"`
-		ReplyMarkup replyMarkup `json:"reply_markup"`
+		ChatID      string       `json:"chat_id"`
+		ParseMode   string       `json:"parse_mode"`
+		Text        string       `json:"text"`
+		ReplyMarkup *replyMarkup `json:"reply_markup,omitempty"`
 	}{
-		ChatID:    t.ChatID,
-		ParseMode: telegramParseMode,
-		Text:      text,
-		ReplyMarkup: replyMarkup{
+		ChatID:      t.ChatID,
+		ParseMode:   telegramParseMode,
+		Text:        text,
+		ReplyMarkup: nil,
+	}
+	if message.URL != "" {
+		telegramMessage.ReplyMarkup = &replyMarkup{
 			InlineKeyboard: [][]inlineKeyboard{
 				{{Text: "Read", URL: message.URL, SwitchInlineQuery: ""}},
 			},
-		},
+		}
 	}
 
 	requestBody, err := json.Marshal(telegramMessage)
 	if err != nil {
-		return fmt.Errorf("preparing request body: %w", err)
+		return &PermanentError{Err: fmt.Errorf("preparing request body: %w", err)}
 	}
 
 	requestURL := fmt.Sprintf("%s/bot%s/sendMessage", t.baseURL, t.BotAPIToken)
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, requestURL, bytes.NewBuffer(requestBody))
-	req.Header.Set("Content-Type", "application/json")
-
-	//nolint:exhaustruct // no need to set any other fields
-	client := &http.Client{Timeout: telegramTimeout}
-
-	resp, err := client.Do(req)
+	resp, err := post(ctx, requestURL, requestBody)
 	if err != nil {
 		return fmt.Errorf("executing request to Telegram API: %w", err)
 	}
@@ -118,6 +111,7 @@ func (t Telegram) Send(message Story) error {
 	}
 
 	var telegramResponse struct {
+		Code        int    `json:"error_code"` //nolint:tagliatelle // Telegram API schema
 		OK          bool   `json:"ok"`
 		Description string `json:"description"`
 	}
@@ -128,7 +122,8 @@ func (t Telegram) Send(message Story) error {
 	}
 
 	if !telegramResponse.OK {
-		return fmt.Errorf("%w: %s", errUnacceptableResponseFromTelegram, telegramResponse.Description)
+		return classifyStatus(telegramResponse.Code,
+			fmt.Errorf("%w: %s", errUnacceptableResponseFromTelegram, telegramResponse.Description))
 	}
 
 	return nil

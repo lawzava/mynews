@@ -18,6 +18,7 @@ import (
 const (
 	sampleFeedURL       = "https://hnrss.org/newest.atom"
 	stdoutBroadcastType = "stdout"
+	feedBroadcastType   = "feed"
 )
 
 var errDuplicateBroadcast = errors.New("duplicate broadcast target across apps")
@@ -93,14 +94,23 @@ type fileStructureSource struct {
 }
 
 func fromFile(configFilePath, storageFilePath string, log *logger.Log) (*Config, error) {
-	_, err := os.Stat(configFilePath) //nolint:gosec // path is the user-provided CLI config location
+	file, err := readConfigFile(configFilePath, log)
+	if err != nil {
+		return nil, err
+	}
+
+	return file.toConfig(storageFilePath, log)
+}
+
+func readConfigFile(configFilePath string, log *logger.Log) (*fileStructure, error) {
+	_, err := os.Stat(configFilePath)
 	if os.IsNotExist(err) {
 		log.Warn(fmt.Sprintf("File '%s' does not exist", configFilePath))
 
 		return nil, fmt.Errorf("file '%s' does not exist: %w", configFilePath, err)
 	}
 
-	configFile, err := os.Open(configFilePath) //nolint:gosec // path is the user-provided CLI config location
+	configFile, err := os.Open(configFilePath)
 	if err != nil {
 		return nil, fmt.Errorf("opening config file: %w", err)
 	}
@@ -121,7 +131,7 @@ func fromFile(configFilePath, storageFilePath string, log *logger.Log) (*Config,
 		return nil, fmt.Errorf("%w: trailing data", errInvalidConfig)
 	}
 
-	return file.toConfig(storageFilePath, log)
+	return &file, nil
 }
 
 func durationOr(value string, fallback time.Duration) (time.Duration, error) {
@@ -445,7 +455,7 @@ func (fe *fileStructureElement) broadcastClient() (broadcast.Broadcast, error) {
 	}
 
 	switch kind {
-	case "feed":
+	case feedBroadcastType:
 		return new(feed.Feed), nil
 	case "telegram":
 		client, err = broadcast.NewTelegramClient(

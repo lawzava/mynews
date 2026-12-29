@@ -108,8 +108,8 @@ func conflictingModes(createSample, validateOnly bool, importOPML string) bool {
 
 func New(log *logger.Log) (*Config, error) {
 	var (
-		configFileLocation, storageFileLocation, importOPML string
-		createSample, validateOnly                          bool
+		configFileLocation, storageFileLocation, importOPML, feedAddr string
+		createSample, validateOnly                                    bool
 	)
 
 	flag.StringVar(&configFileLocation, "config", "",
@@ -121,14 +121,22 @@ func New(log *logger.Log) (*Config, error) {
 	flag.BoolVar(&createSample, "create", false, `Creates a sample config file.`)
 	flag.BoolVar(&validateOnly, "validate", false, "Check the config without starting mynews or reading state.")
 	flag.StringVar(&importOPML, "import-opml", "", "Path to an OPML file to import feeds from into a new config.")
+	flag.StringVar(&feedAddr, "feed-only", "", "Serve all configured sources on IP:port using isolated -storage PATH.")
 	flag.Parse()
+
+	switch feedOnlyFlags() {
+	case 0: // ordinary notification mode
+	case 1:
+		return feedOnlyCLI(configFileLocation, storageFileLocation, feedAddr, validateOnly, log)
+	default:
+		return nil, errFeedAddr
+	}
 
 	if conflictingModes(createSample, validateOnly, importOPML) {
 		return nil, errMode
 	}
 
-	configFileLocation = cmp.Or(configFileLocation, os.Getenv(configFilePathEnvironmentVariable),
-		os.ExpandEnv(configFileDefaultLocation))
+	configFileLocation = configPath(configFileLocation)
 
 	if createSample {
 		err := createSampleFile(configFileLocation)
@@ -152,6 +160,14 @@ func New(log *logger.Log) (*Config, error) {
 		return nil, fmt.Errorf("created config from OPML: %w", ErrCreatedNewFile)
 	}
 
+	return loadConfig(configFileLocation, storageFileLocation, validateOnly, log)
+}
+
+func configPath(path string) string {
+	return cmp.Or(path, os.Getenv(configFilePathEnvironmentVariable), os.ExpandEnv(configFileDefaultLocation))
+}
+
+func loadConfig(configFileLocation, storageFileLocation string, validateOnly bool, log *logger.Log) (*Config, error) {
 	config, err := fromFile(configFileLocation, storageFileLocation, log)
 	if err != nil {
 		return nil, fmt.Errorf("parsing config from file: %w", err)

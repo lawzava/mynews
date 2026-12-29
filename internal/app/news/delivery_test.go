@@ -29,6 +29,22 @@ const (
 	plainDescription = "clean & short"
 )
 
+func TestLocalFeedDoesNotThrottle(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		news := hostedNews(t).news
+		news.cfg.SleepDurationBetweenBroadcasts = time.Hour
+		start := time.Now()
+
+		sendItems(t, news, news.cfg.Feed, openSource(), recentItem("a", storyBase), recentItem("b", storyBase+"b"))
+
+		if news.metrics.Delivered.Load() != 2 || time.Since(start) != 0 {
+			t.Fatalf("local deliveries = %d, elapsed = %s", news.metrics.Delivered.Load(), time.Since(start))
+		}
+	})
+}
+
 type destination struct {
 	captureBroadcast
 

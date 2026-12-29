@@ -6,6 +6,7 @@ import (
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/scorer"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -18,11 +19,9 @@ func (f *fileStructure) validate() error {
 		return fmt.Errorf("%w: apps must not be empty", errInvalidConfig)
 	}
 
-	if f.MetricsAddr != "" {
-		host, port, err := net.SplitHostPort(f.MetricsAddr)
-		if err != nil || strings.ContainsAny(host, " /\t\n") || !validPort(port) {
-			return fmt.Errorf("%w: metricsAddr must be host:port", errInvalidConfig)
-		}
+	err := f.validateListeners()
+	if err != nil {
+		return err
 	}
 
 	if !f.ScoringErrorPolicy.valid() || !f.HackerNewsErrorPolicy.valid() {
@@ -32,6 +31,28 @@ func (f *fileStructure) validate() error {
 
 	if f.Scoring != nil {
 		return f.Scoring.validate()
+	}
+
+	return nil
+}
+
+func (f *fileStructure) validateListeners() error {
+	var metricsPort uint64
+
+	if f.MetricsAddr != "" {
+		host, port, err := net.SplitHostPort(f.MetricsAddr)
+		if err != nil || strings.ContainsAny(host, " /\t\n") || !validPort(port) {
+			return fmt.Errorf("%w: metricsAddr must be host:port", errInvalidConfig)
+		}
+
+		metricsPort, _ = strconv.ParseUint(port, 10, 16)
+	}
+
+	if f.FeedAddr != "" {
+		addr, err := netip.ParseAddrPort(f.FeedAddr)
+		if err != nil || addr.Port() == 0 || uint64(addr.Port()) == metricsPort {
+			return fmt.Errorf("%w: feedAddr must be a separate IP:port with a nonzero port", errInvalidConfig)
+		}
 	}
 
 	return nil

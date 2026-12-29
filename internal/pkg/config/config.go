@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"mynews/internal/pkg/broadcast"
+	"mynews/internal/pkg/feed"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/storage"
 	"os"
@@ -59,6 +60,8 @@ type Config struct {
 
 	// MetricsAddr, when set (e.g. ":8080"), serves /healthz and /metrics.
 	MetricsAddr string
+	FeedAddr    string
+	Feed        *feed.Feed
 }
 
 type ScoringConfig struct {
@@ -166,6 +169,13 @@ func New(log *logger.Log) (*Config, error) {
 // PrepareStorage proves we can replace a snapshot before starting any delivery.
 // Only write after recovery: a corrupt or unreadable store must not be reset.
 func (c *Config) PrepareStorage(log *logger.Log) error {
+	if c.Feed != nil {
+		err := c.Feed.Restore(c.StorageFilePath + ".feed.json")
+		if err != nil {
+			return fmt.Errorf("recovering feed snapshot: %w", err)
+		}
+	}
+
 	err := c.Store.RecoverFromFile(c.StorageFilePath, log, c.Apps[0].Broadcast.Name())
 	if err != nil {
 		return fmt.Errorf("recovering storage: %w", err)

@@ -2,9 +2,12 @@ package news
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"mynews/internal/pkg/config"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/parser"
+	"net"
 	"sync"
 	"time"
 )
@@ -20,6 +23,38 @@ const (
 // Run polls every configured feed in a loop until ctx is canceled, returning
 // nil on a clean shutdown.
 func (n *News) Run(ctx context.Context, log *logger.Log) error {
+	if n.cfg.Feed == nil {
+		return n.runLoop(ctx, log)
+	}
+
+	var lc net.ListenConfig
+
+	listener, err := lc.Listen(ctx, "tcp", n.cfg.FeedAddr)
+	if err != nil {
+		return fmt.Errorf("binding feed listener: %w", err)
+	}
+
+	log.Info("Serving news feed on " + n.cfg.FeedAddr)
+
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+
+	done := make(chan error, 1)
+
+	go func() {
+		defer stop()
+
+		done <- n.cfg.Feed.Serve(ctx, listener)
+	}()
+
+	err = n.runLoop(ctx, log)
+
+	stop()
+
+	return errors.Join(err, <-done)
+}
+
+func (n *News) runLoop(ctx context.Context, log *logger.Log) error {
 	for ctx.Err() == nil {
 		err := n.poll(ctx, log)
 		if err != nil {

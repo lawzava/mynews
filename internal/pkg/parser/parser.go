@@ -23,7 +23,12 @@ type Item struct {
 	Description       string
 	PublishedAt       string
 	PublishedAtParsed time.Time
+	feedLink          bool
 }
+
+// IsFeedLink reports whether the article points back to the final feed
+// document. Keep only the result, not a possibly signed redirect URL.
+func (item *Item) IsFeedLink() bool { return item.feedLink }
 
 type Result struct {
 	Items       []Item
@@ -97,12 +102,12 @@ func (feed *document) result(root xml.Name, base *url.URL) (Result, error) {
 	case root.Local == "rss" && feed.Channel != nil:
 		for i := range feed.Channel.Items {
 			entry := &feed.Channel.Items[i]
-			result.add(entry.item(base), entry.PubDate)
+			result.add(entry.item(base), base, entry.PubDate)
 		}
 	case root.Local == "feed" && root.Space == "http://www.w3.org/2005/Atom":
 		for i := range feed.Entries {
 			entry := &feed.Entries[i]
-			result.add(entry.item(base), entry.Published, entry.Updated)
+			result.add(entry.item(base), base, entry.Published, entry.Updated)
 		}
 	default:
 		return Result{}, fmt.Errorf("%w: %q", errInvalidFeed, root.Local)
@@ -111,12 +116,13 @@ func (feed *document) result(root xml.Name, base *url.URL) (Result, error) {
 	return result, nil
 }
 
-func (result *Result) add(item *Item, dates ...string) {
+func (result *Result) add(item *Item, base *url.URL, dates ...string) {
 	for _, date := range dates {
 		parsed, err := timeparser.ParseUTC(date)
 		if err == nil {
 			item.PublishedAt = date
 			item.PublishedAtParsed = parsed
+			item.feedLink = sameDocument(base, item.Link)
 			result.Items = append(result.Items, *item)
 
 			return
@@ -124,6 +130,21 @@ func (result *Result) add(item *Item, dates ...string) {
 	}
 
 	result.Skipped++
+}
+
+func sameDocument(base *url.URL, link string) bool {
+	if base == nil {
+		return false
+	}
+
+	ref, err := url.Parse(link)
+	if err != nil || ref.Scheme != base.Scheme || !strings.EqualFold(ref.Host, base.Host) ||
+		ref.RawQuery != base.RawQuery {
+		return false
+	}
+
+	// Fragment references may have removed dot segments from the base path.
+	return ref.Path == base.Path || ref.Path == base.ResolveReference(new(url.URL)).Path
 }
 
 func resolve(base *url.URL, link string) string {

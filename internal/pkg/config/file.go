@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mynews/internal/pkg/broadcast"
+	"mynews/internal/pkg/feed"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/storage"
 	"os"
@@ -28,6 +29,7 @@ type fileStructure struct {
 	StorageFilePath string `json:"storageFilePath,omitempty"`
 
 	MetricsAddr string `json:"metricsAddr,omitempty"`
+	FeedAddr    string `json:"feedAddr,omitempty"`
 
 	Elements []fileStructureElement `json:"apps"`
 
@@ -195,8 +197,19 @@ func (f *fileStructure) toConfig(storageFilePath string, log *logger.Log) (*Conf
 	config.ScoringErrorPolicy = f.ScoringErrorPolicy
 	config.HackerNewsErrorPolicy = f.HackerNewsErrorPolicy
 	config.MetricsAddr = f.MetricsAddr
+	config.FeedAddr = f.FeedAddr
 	config.StorageFilePath = resolveStorageFilePath(f.StorageFilePath, storageFilePath)
+	config.Scoring = f.scoringConfig()
 
+	err = f.configureApps(&config, log)
+	if err != nil {
+		return nil, err
+	}
+
+	return &config, nil
+}
+
+func (f *fileStructure) configureApps(config *Config, log *logger.Log) error {
 	if len(f.Elements) == 0 {
 		f.Elements = []fileStructureElement{f.legacyElement()}
 	}
@@ -204,28 +217,32 @@ func (f *fileStructure) toConfig(storageFilePath string, log *logger.Log) (*Conf
 	seenBroadcasts := make(map[string]bool, len(f.Elements))
 
 	for idx := range f.Elements {
-		var elementConfig App
-
-		elementConfig, err = f.Elements[idx].prepareConfigElement(f.Scoring, log)
+		elementConfig, err := f.Elements[idx].prepareConfigElement(f.Scoring, log)
 		if err != nil {
-			return nil, fmt.Errorf("apps[%d]: %w", idx, err)
+			return fmt.Errorf("apps[%d]: %w", idx, err)
 		}
 
 		// Apps share dedup/cleanup state per broadcast target, so two apps with
 		// the same target would corrupt each other's seen-story tracking.
 		name := elementConfig.Broadcast.Name()
 		if seenBroadcasts[name] {
-			return nil, fmt.Errorf("%w: %q (merge their sources into one app)", errDuplicateBroadcast, name)
+			return fmt.Errorf("%w: %q (merge their sources into one app)", errDuplicateBroadcast, name)
 		}
 
 		seenBroadcasts[name] = true
 
+		if target, ok := elementConfig.Broadcast.(*feed.Feed); ok {
+			config.Feed = target
+		}
+
 		config.Apps = append(config.Apps, elementConfig)
 	}
 
-	config.Scoring = f.scoringConfig()
+	if (config.Feed != nil) != (config.FeedAddr != "") {
+		return fmt.Errorf("%w: feedAddr and a single feed app must be configured together", errInvalidConfig)
+	}
 
-	return &config, nil
+	return nil
 }
 
 func (f *fileStructure) legacyElement() fileStructureElement {
@@ -290,6 +307,7 @@ func leanFileStructure(sources []fileStructureSource) fileStructure {
 		SleepDurationBetweenBroadcasts:  "",
 		StorageFilePath:                 "",
 		MetricsAddr:                     "",
+		FeedAddr:                        "",
 		Elements:                        []fileStructureElement{stdoutElement(sources)},
 		Scoring:                         nil,
 		ScoringErrorPolicy:              "",
@@ -422,11 +440,13 @@ func (fe *fileStructureElement) broadcastClient() (broadcast.Broadcast, error) {
 	kind := strings.ToLower(fe.BroadcastType)
 
 	webhooks := map[string]string{discord: fe.DiscordWebhookURL, slack: fe.SlackWebhookURL, webhook: fe.WebhookURL}
-	if endpoint, ok := webhooks[kind]; ok && !validHTTPURL(endpoint) {
+	if !validEndpoint(webhooks, kind) {
 		return nil, fmt.Errorf("%w: invalid %s webhook URL", errInvalidConfig, kind)
 	}
 
 	switch kind {
+	case "feed":
+		return new(feed.Feed), nil
 	case "telegram":
 		client, err = broadcast.NewTelegramClient(
 			strings.TrimSpace(fe.TelegramBotAPIToken), strings.TrimSpace(fe.TelegramChatID))
@@ -447,4 +467,10 @@ func (fe *fileStructureElement) broadcastClient() (broadcast.Broadcast, error) {
 	}
 
 	return client, nil
+}
+
+func validEndpoint(webhooks map[string]string, kind string) bool {
+	endpoint, ok := webhooks[kind]
+
+	return !ok || validHTTPURL(endpoint)
 }

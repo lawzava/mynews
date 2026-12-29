@@ -18,6 +18,24 @@ type Story struct {
 	Reason  string  `json:"scoreReason,omitempty"`
 }
 
+// Delivery metadata belongs to one queued send, never to the serialized Story.
+type Delivery struct {
+	ID          string
+	PublishedAt time.Time
+}
+
+type deliveryKey struct{}
+
+func WithDelivery(ctx context.Context, delivery Delivery) context.Context {
+	return context.WithValue(ctx, deliveryKey{}, delivery)
+}
+
+func DeliveryFrom(ctx context.Context) Delivery {
+	delivery, _ := ctx.Value(deliveryKey{}).(Delivery)
+
+	return delivery
+}
+
 type Broadcast interface {
 	Send(ctx context.Context, message Story) error
 	Name() string

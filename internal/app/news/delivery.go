@@ -101,7 +101,9 @@ func (n *News) send(ctx context.Context, target broadcast.Broadcast, work *attem
 		n.metrics.Retries.Add(1)
 	}
 
-	err = target.Send(ctx, entry.Story)
+	delivery := broadcast.Delivery{ID: entry.StoryID, PublishedAt: entry.Published}
+
+	err = target.Send(broadcast.WithDelivery(ctx, delivery), entry.Story)
 	if err == nil {
 		n.metrics.Delivered.Add(1)
 
@@ -112,13 +114,19 @@ func (n *News) send(ctx context.Context, target broadcast.Broadcast, work *attem
 		err = errors.Join(err, n.failed(name, work, err, log))
 	}
 
-	sleep(ctx, n.cfg.SleepDurationBetweenBroadcasts)
+	n.throttle(ctx, target)
 
 	if err != nil {
 		return fmt.Errorf("broadcasting story: %w", err)
 	}
 
 	return nil
+}
+
+func (n *News) throttle(ctx context.Context, target broadcast.Broadcast) {
+	if target != n.cfg.Feed {
+		sleep(ctx, n.cfg.SleepDurationBetweenBroadcasts)
+	}
 }
 
 func (n *News) delivered(target broadcast.Broadcast, work *attempt) error {

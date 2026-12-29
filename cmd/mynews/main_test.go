@@ -12,7 +12,16 @@ import (
 	"time"
 )
 
-const cliMarker = "--"
+const (
+	cliMarker     = "--"
+	configFlag    = "-config"
+	storageFlag   = "-storage"
+	validateFlag  = "-validate"
+	createFlag    = "-create"
+	importFlag    = "-import-opml"
+	companionFlag = "-feed-only"
+	companionAddr = "127.0.0.1:8801"
+)
 
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == cliMarker {
@@ -63,7 +72,7 @@ func TestFreshHome(t *testing.T) {
 	opml := filepath.Join(t.TempDir(), "feeds.opml")
 	writeFixture(t, opml, `<opml><body><outline xmlUrl="https://example.org/rss"/></body></opml>`)
 
-	for _, args := range [][]string{{"-create"}, {"-import-opml", opml}} {
+	for _, args := range [][]string{{createFlag}, {importFlag, opml}} {
 		t.Run(args[0], func(t *testing.T) {
 			t.Parallel()
 
@@ -90,8 +99,6 @@ func TestFreshHome(t *testing.T) {
 func TestValidateOffline(t *testing.T) {
 	t.Parallel()
 
-	const configFlag = "-config"
-
 	home := t.TempDir()
 	path := filepath.Join(home, "config.json")
 	writeFixture(t, path, `{"scoring":{"enabled":true,"interests":["Linux"]},
@@ -113,7 +120,7 @@ func TestValidateOffline(t *testing.T) {
 
 	writeFixture(t, path, `{"sources":[{"url":"not a URL"}]}`)
 
-	for _, args := range [][]string{{configFlag, path}, {configFlag, path, "-validate"}} {
+	for _, args := range [][]string{{configFlag, path}, {configFlag, path, validateFlag}} {
 		if output := cli(t, home, false, args...); !strings.Contains(output, "HTTP(S)") {
 			t.Fatalf("expected URL validation failure, got %s", output)
 		}
@@ -134,7 +141,7 @@ func TestHostedFeedOptIn(t *testing.T) {
 	path := filepath.Join(home, "hosted.json")
 	state := filepath.Join(home, "state")
 	writeFixture(t, state+".feed.json", "corrupt")
-	args := []string{"-config", path, "-storage", state}
+	args := []string{configFlag, path, storageFlag, state}
 
 	for _, invalid := range []string{
 		`{` + apps + `}`,
@@ -176,5 +183,93 @@ func TestFeedBindFailure(t *testing.T) {
 	output := cli(t, home, false, "-config", path)
 	if !strings.Contains(output, "binding feed listener") {
 		t.Fatal(output)
+	}
+}
+
+func TestFeedOnlyOffline(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+	base := filepath.Join(home, "state")
+
+	writeFixture(t, path, `{"metricsAddr":":8801","scoring":{"enabled":true,"interests":["private"]},
+		"apps":[{"broadcastType":"telegram","telegramBotAPIToken":"private",
+		"sources":[{"url":"https://example.org/private"}]},
+		{"broadcastType":"webhook","webhookURL":"private","sources":[{"url":"https://example.org/rss"}]}]}`)
+
+	args := []string{configFlag, path, storageFlag, base, companionFlag, companionAddr, validateFlag}
+
+	output := cli(t, home, true, args...)
+	if !strings.Contains(output, "2 sources") || strings.Contains(output, "private") {
+		t.Fatal(output)
+	}
+
+	files, err := os.ReadDir(home)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("validation changed state: %v, %v", files, err)
+	}
+
+	for _, invalid := range []string{
+		`{"sources":[]}`,
+		`{"sources":[{"url":"private"}]}`,
+		`{"sources":[{"url":"https://example.org","ignoreStoriesBefore":"private"}]}`,
+		`{"private":true}`,
+	} {
+		writeFixture(t, path, invalid)
+
+		if output := cli(t, home, false, args...); strings.Contains(output, "private") {
+			t.Fatal(output)
+		}
+	}
+}
+
+func TestFeedOnlyRequiresExplicitFlags(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+	base := filepath.Join(home, "state")
+
+	writeFixture(t, path, `{"storageFilePath":"primary","sources":[{"url":"https://example.org/rss"}]}`)
+
+	for _, args := range [][]string{
+		{companionFlag, companionAddr},
+		{companionFlag, companionAddr, "-storage="},
+		{companionFlag, companionAddr, storageFlag, " "},
+		{storageFlag, base, companionFlag, ""},
+		{storageFlag, base, "-feed-only="},
+		{storageFlag, base, companionFlag, "private:1234"},
+		{storageFlag, base, companionFlag, ":8801"},
+		{storageFlag, base, companionFlag, "127.0.0.1:0"},
+		{storageFlag, base, companionFlag, "127.0.0.1:65536"},
+		{storageFlag, base, companionFlag, "private", companionFlag, companionAddr},
+		{storageFlag, base, "unexpected", companionFlag, companionAddr},
+		{storageFlag, base, companionFlag, companionAddr, "-import-opml="},
+	} {
+		output := cli(t, home, false, append([]string{configFlag, path, validateFlag}, args...)...)
+		if strings.Contains(output, "private") {
+			t.Fatal(output)
+		}
+	}
+}
+
+func TestFeedOnlyCannotCreateConfig(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	opml := filepath.Join(home, "feeds.opml")
+	writeFixture(t, opml, `<opml><body><outline xmlUrl="https://example.org/rss"/></body></opml>`)
+
+	for _, args := range [][]string{{createFlag}, {importFlag, opml}} {
+		output := cli(t, home, false, append([]string{companionFlag, companionAddr, storageFlag, "state"}, args...)...)
+		if !strings.Contains(output, "incompatible") {
+			t.Fatal(output)
+		}
+	}
+
+	_, err := os.Stat(filepath.Join(home, ".config"))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("configuration directory created: %v", err)
 	}
 }

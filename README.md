@@ -61,7 +61,7 @@ mynews
 ```
 
 By default the config and persistent state live in `$HOME/.config/mynews/`.
-`-config` takes precedence over `MYNEWS_CONFIG_FILE`. For storage, the first nonempty
+`-config` takes precedence over `MYNEWS_CONFIG_FILE`. Outside `-feed-only`, the first nonempty
 setting wins: `storageFilePath`, `-storage`, `MYNEWS_STORAGE_FILE`, then the default
 `data.json` in that directory. Use one process per state path.
 
@@ -183,6 +183,43 @@ neither. Restore a known good backup rather than resetting dedup. To disable, re
 the proxy route, port mapping, `feedAddr` and feed app, then restart with the previous
 config. Leave the state files intact. Re-enabling can republish old history and queued
 stories, even after changing sources. Use separate state for a different audience.
+
+### Feed-only companion
+
+Run a second process against the **same config** without editing it. Check the
+source count offline first, then start the companion:
+
+```sh
+mynews -config ./config.json -feed-only 127.0.0.1:8800 -storage ./companion/state -validate
+mynews -config ./config.json -feed-only 127.0.0.1:8800 -storage ./companion/state
+```
+
+`-feed-only IP:port` requires a literal IP and nonzero port. It replaces all
+destinations with one immediate feed, disables metrics and ignores digests.
+It uses every app's sources, or top-level `sources` when there are no apps.
+Repeated URLs keep their separate filters and scoring settings but share feed
+deduplication. With a `reject` error policy, a failed lookup can mark a story
+seen before another route has a chance to accept it.
+The companion polls independently, so running both processes
+adds upstream requests and can download a second copy of the scoring model.
+Restart the companion to pick up config changes. Stop it to disable the feed.
+
+An explicit `-storage PATH` is required even with `-validate`. It overrides
+`storageFilePath` and `MYNEWS_STORAGE_FILE` for this process only. The companion
+uses `PATH.feed-only/data.json`, its `.delivery.json` and `.feed.json` sidecars,
+and `PATH.feed-only/models/` instead of `scoring.modelDir`. Give it a dedicated
+writable directory. Do not mount the primary data directory or alias its files.
+The startup check rejects dangling links and paths it cannot traverse.
+`-create` and `-import-opml` cannot be combined with this mode.
+
+For Docker, mount the original `./config.json:/etc/config.json:ro` and a separate
+`./companion:/var/lib/companion` directory. Run `mynews -config /etc/config.json
+-storage /var/lib/companion/state -feed-only 0.0.0.0:8800` inside the container.
+Publish **only** `127.0.0.1:8800:8800` and use Tailscale Serve on the host for
+tailnet access, not Funnel. Restrict access to trusted readers with tailnet ACLs.
+Runtime errors can include source URLs. Keep logs private or use `--log-driver none`.
+The [hosted feed](#hosted-feed) has no authentication and can expose private
+stories and links from **every** destination through `/feed.json` and `/feed.xml`.
 
 ### Paseo, Muse and local MCP
 

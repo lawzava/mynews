@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,12 +21,22 @@ const (
 	writeTimeout      = 15 * time.Second
 	idleTimeout       = 30 * time.Second
 	headerBytes       = 16 << 10
+	readMethods       = "GET, HEAD"
+	jsonRoute         = "/feed.json"
 )
 
 type limiter struct {
 	mu     sync.Mutex
 	until  time.Time
 	counts map[netip.Addr]int
+}
+
+type endpoint struct {
+	cache     atomic.Pointer[representations]
+	peers     limiter
+	private   *privateAccess
+	sanitized bool
+	proxy     netip.Addr
 }
 
 type privateAccess struct {
@@ -51,15 +62,47 @@ func (a *privateAccess) allows(req *http.Request) bool {
 	return err == nil && host.Addr().Zone() == ""
 }
 
-// Use only the socket peer. Refuse new peers when full instead of evicting
-// active counters and letting a rotating set of clients reset the limit.
-func (l *limiter) retryAfter(remote string) int {
-	peer, err := netip.ParseAddrPort(remote)
-	if err != nil {
-		return 1
+func clientAddress(req *http.Request, proxy netip.Addr) netip.Addr {
+	peer, err := netip.ParseAddrPort(req.RemoteAddr)
+	if err != nil || peer.Port() == 0 {
+		return netip.Addr{}
 	}
 
-	address := peer.Addr().Unmap()
+	socket := peer.Addr().Unmap()
+	if socket != proxy {
+		return socket
+	}
+
+	return forwardedAddress(req.Header.Values("X-Forwarded-For"), socket)
+}
+
+func forwardedAddress(values []string, socket netip.Addr) netip.Addr {
+	// Only the last hop appended by the trusted proxy is authoritative.
+	if len(values) == 0 {
+		return socket
+	}
+
+	last := values[len(values)-1]
+
+	client, err := netip.ParseAddr(strings.Trim(last[strings.LastIndexByte(last, ',')+1:], " \t"))
+	if err != nil || client.Zone() != "" {
+		return socket
+	}
+
+	client = client.Unmap()
+	if !client.IsGlobalUnicast() && !client.IsLoopback() && !client.IsLinkLocalUnicast() {
+		return socket
+	}
+
+	return client
+}
+
+// Refuse new peers when full instead of evicting active counters and letting
+// a rotating set of clients reset the limit.
+func (l *limiter) retryAfter(address netip.Addr) int {
+	if !address.IsValid() {
+		return 1
+	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -80,47 +123,90 @@ func (l *limiter) retryAfter(remote string) int {
 	return 0
 }
 
-func (f *Feed) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
+func (e *endpoint) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	headers := writer.Header()
 	headers.Set("X-Content-Type-Options", "nosniff")
 	headers.Set("Cache-Control", "no-store")
 
-	if f.private != nil && !f.private.allows(req) {
+	if e.private != nil && !e.private.allows(req) {
 		writer.WriteHeader(http.StatusForbidden)
 
 		return
 	}
 
-	cache := f.cache.Load()
+	path := req.URL.RequestURI()
 
-	var content representation
+	if e.sanitized {
+		headers.Set("Access-Control-Allow-Origin", "*")
+		headers.Set("Access-Control-Expose-Headers", "ETag, Retry-After")
 
-	switch req.URL.RequestURI() {
-	case "/feed.json":
-		content = cache.json
-	case "/feed.xml":
-		content = cache.rss
-	default:
+		path = req.RequestURI // reject absolute-form targets and all encoded variants
+	}
+
+	if path != jsonRoute && path != "/feed.xml" {
 		writer.WriteHeader(http.StatusNotFound)
 
 		return
 	}
 
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		headers.Set("Allow", "GET, HEAD")
+	if !allowedMethod(req, e.sanitized) {
+		headers.Set("Allow", readMethods)
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 
 		return
 	}
 
-	if delay := f.peers.retryAfter(req.RemoteAddr); delay > 0 {
+	if delay := e.peers.retryAfter(e.budgetKey(req)); delay > 0 {
 		headers.Set("Retry-After", strconv.Itoa(delay))
 		writer.WriteHeader(http.StatusTooManyRequests)
 
 		return
 	}
 
-	if f.private != nil {
+	if req.Method == http.MethodOptions {
+		handlePreflight(writer, req)
+
+		return
+	}
+
+	writeFeed(writer, req, e.cache.Load(), path, e.private != nil)
+}
+
+func allowedMethod(req *http.Request, sanitized bool) bool {
+	return req.Method == http.MethodGet || req.Method == http.MethodHead ||
+		(sanitized && req.Method == http.MethodOptions && req.Header.Get("Origin") != "")
+}
+
+func handlePreflight(writer http.ResponseWriter, req *http.Request) {
+	method := req.Header.Get("Access-Control-Request-Method")
+	fields := req.Header.Values("Access-Control-Request-Headers")
+
+	if (method != http.MethodGet && method != http.MethodHead) ||
+		(len(fields) != 0 && (len(fields) != 1 || !strings.EqualFold(fields[0], "If-None-Match"))) {
+		writer.WriteHeader(http.StatusForbidden)
+
+		return
+	}
+
+	writer.Header().Set("Access-Control-Allow-Methods", readMethods)
+	writer.Header().Set("Access-Control-Allow-Headers", "If-None-Match")
+	writer.WriteHeader(http.StatusNoContent)
+}
+
+func writeFeed(writer http.ResponseWriter, req *http.Request, cache *representations, path string, private bool) {
+	if cache == nil {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+
+		return
+	}
+
+	content := cache.rss
+	if path == jsonRoute {
+		content = cache.json
+	}
+
+	headers := writer.Header()
+	if private {
 		headers.Set("Cache-Control", "private, no-store")
 	} else {
 		headers.Set("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60, stale-if-error=300")
@@ -153,11 +239,11 @@ func (r representation) write(writer http.ResponseWriter, req *http.Request) {
 }
 
 // Serve drains in-flight reads on cancellation and never shares the metrics mux.
-func (f *Feed) Serve(ctx context.Context, listener net.Listener) error {
+func (e *endpoint) Serve(ctx context.Context, listener net.Listener) error {
 	server := &http.Server{ //nolint:exhaustruct // use net/http defaults outside the explicit limits
-		Handler: f, ReadHeaderTimeout: headerTimeout, ReadTimeout: headerTimeout,
+		Handler: e, ReadHeaderTimeout: headerTimeout, ReadTimeout: headerTimeout,
 		WriteTimeout: writeTimeout, IdleTimeout: idleTimeout, MaxHeaderBytes: headerBytes,
-		DisableGeneralOptionsHandler: f.private != nil, // check the peer even for OPTIONS *
+		DisableGeneralOptionsHandler: e.private != nil || e.sanitized,
 	}
 	done := make(chan error, 1)
 
@@ -165,25 +251,49 @@ func (f *Feed) Serve(ctx context.Context, listener net.Listener) error {
 
 	select {
 	case <-ctx.Done():
-		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), headerTimeout)
-		defer cancel()
+		err := drainServer(ctx, server)
 
-		err := server.Shutdown(drain)
-		if err != nil {
-			closeErr := server.Close()
-			if errors.Is(err, context.DeadlineExceeded) && closeErr == nil {
-				return nil
-			}
-
-			return fmt.Errorf("draining feed server: %w", errors.Join(err, closeErr))
-		}
-
-		return nil
+		// If cancellation won before Serve started, it still owns the
+		// listener. Join it before returning so an immediate rebind works.
+		return errors.Join(err, serveError(<-done))
 	case err := <-done:
-		if errors.Is(err, http.ErrServerClosed) {
+		return errors.Join(serveError(err), server.Close())
+	}
+}
+
+func (e *endpoint) budgetKey(req *http.Request) netip.Addr {
+	addr := clientAddress(req, e.proxy)
+	if e.sanitized && addr.Is6() {
+		// Treat rotating IPv6 privacy addresses as one public reader.
+		const subnetBits = 64
+
+		return netip.PrefixFrom(addr, subnetBits).Masked().Addr()
+	}
+
+	return addr
+}
+
+func serveError(err error) error {
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+
+	return fmt.Errorf("serving feed: %w", err)
+}
+
+func drainServer(ctx context.Context, server *http.Server) error {
+	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), headerTimeout)
+	defer cancel()
+
+	err := server.Shutdown(drain)
+	if err != nil {
+		closeErr := server.Close()
+		if errors.Is(err, context.DeadlineExceeded) && closeErr == nil {
 			return nil
 		}
 
-		return fmt.Errorf("serving feed: %w", err)
+		return fmt.Errorf("draining feed server: %w", errors.Join(err, closeErr))
 	}
+
+	return nil
 }

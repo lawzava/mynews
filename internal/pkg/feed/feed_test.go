@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	jsonPath = "/feed.json"
-	xmlPath  = "/feed.xml"
-	link     = "https://example.org/news?a=1&b=2"
-	secret   = "private-interest"
+	jsonPath    = "/feed.json"
+	xmlPath     = "/feed.xml"
+	metricsPath = "/metrics"
+	link        = "https://example.org/news?a=1&b=2"
+	secret      = "private-interest"
+	noStore     = "no-store"
 )
 
 func metadata(n int) broadcast.Delivery {
@@ -52,7 +54,7 @@ func restore(t *testing.T, path string) *feed.Feed {
 	return target
 }
 
-func request(t *testing.T, target *feed.Feed, method, path, tag string) *httptest.ResponseRecorder {
+func request(t *testing.T, target http.Handler, method, path, tag string) *httptest.ResponseRecorder {
 	t.Helper()
 
 	req := httptest.NewRequestWithContext(t.Context(), method, path, nil)
@@ -165,7 +167,7 @@ func TestRepresentations(t *testing.T) {
 	checkRSS(t, target)
 }
 
-func checkCaching(t *testing.T, target *feed.Feed, path, tag string) {
+func checkCaching(t *testing.T, target http.Handler, path, tag string) {
 	t.Helper()
 
 	head := request(t, target, http.MethodHead, path, "")
@@ -231,7 +233,7 @@ func expectForbidden(t *testing.T, target *feed.Feed, req *http.Request) {
 	rec := httptest.NewRecorder()
 	target.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusForbidden || rec.Body.Len() != 0 || rec.Header().Get("Cache-Control") != "no-store" ||
+	if rec.Code != http.StatusForbidden || rec.Body.Len() != 0 || rec.Header().Get("Cache-Control") != noStore ||
 		rec.Header().Get("ETag") != "" || rec.Header().Get("Retry-After") != "" {
 		t.Fatalf("%q %q: %d %v", req.Host, req.RemoteAddr, rec.Code, rec.Header())
 	}
@@ -285,7 +287,7 @@ func TestRoutesAndPeerLimit(t *testing.T) {
 	target := restore(t, filepath.Join(t.TempDir(), "routes"))
 
 	for _, path := range []string{
-		"/metrics", "/healthz", "/mcp", "/feed.json?q=hi", "/feed.xml?", "/%66eed.json", "/feed%2exml",
+		metricsPath, "/healthz", "/mcp", "/feed.json?q=hi", "/feed.xml?", "/%66eed.json", "/feed%2exml",
 	} {
 		if request(t, target, http.MethodGet, path, "").Code != http.StatusNotFound {
 			t.Errorf("exposed %s", path)

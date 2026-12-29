@@ -62,6 +62,9 @@ type Config struct {
 	MetricsAddr string
 	FeedAddr    string
 	Feed        *feed.Feed
+
+	PublicFeedAddr string
+	PublicFeed     *feed.Public
 }
 
 type ScoringConfig struct {
@@ -89,6 +92,7 @@ type DigestConfig struct {
 }
 
 const (
+	configFlag                        = "config"
 	configFilePathEnvironmentVariable = "MYNEWS_CONFIG_FILE"
 	configFileDefaultLocation         = "$HOME/.config/mynews/config.json"
 
@@ -109,11 +113,11 @@ func conflictingModes(createSample, validateOnly bool, importOPML string) bool {
 func New(log *logger.Log) (*Config, error) {
 	var (
 		configFileLocation, storageFileLocation, importOPML, feedAddr string
-		privateAddr, privatePeer                                      string
+		mirror                                                        mirrorFlags
 		createSample, validateOnly                                    bool
 	)
 
-	flag.StringVar(&configFileLocation, "config", "",
+	flag.StringVar(&configFileLocation, configFlag, "",
 		fmt.Sprintf("Path to config file. Defaults to '%s'.", configFileDefaultLocation))
 
 	flag.StringVar(&storageFileLocation, "storage", "",
@@ -123,12 +127,11 @@ func New(log *logger.Log) (*Config, error) {
 	flag.BoolVar(&validateOnly, "validate", false, "Check the config without starting mynews or reading state.")
 	flag.StringVar(&importOPML, "import-opml", "", "Path to an OPML file to import feeds from into a new config.")
 	flag.StringVar(&feedAddr, feedOnlyFlag, "", "Serve all configured sources on IP:port using isolated -storage PATH.")
-	flag.StringVar(&privateAddr, privateAddrFlag, "", "Mirror notifications on IP:port with -private-feed-peer.")
-	flag.StringVar(&privatePeer, privatePeerFlag, "", "Allow one socket peer IP on -private-feed-addr.")
+	mirror.register()
 	flag.Parse()
 
-	if countFlag(privateAddrFlag)+countFlag(privatePeerFlag) != 0 {
-		return privateFeedCLI(configFileLocation, storageFileLocation, privateAddr, privatePeer, validateOnly, log)
+	if mirror.requested() {
+		return mirror.configure(configFileLocation, storageFileLocation, validateOnly, log)
 	}
 
 	switch countFlag(feedOnlyFlag) {

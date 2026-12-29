@@ -27,29 +27,51 @@ func (n *News) Run(ctx context.Context, log *logger.Log) error {
 		return n.runLoop(ctx, log)
 	}
 
-	var lc net.ListenConfig
+	var bind net.ListenConfig
 
-	listener, err := lc.Listen(ctx, "tcp", n.cfg.FeedAddr)
+	listener, err := bind.Listen(ctx, "tcp", n.cfg.FeedAddr)
 	if err != nil {
 		return fmt.Errorf("binding feed listener: %w", err)
 	}
 
-	log.Info("Serving news feed on " + n.cfg.FeedAddr)
+	var public net.Listener
+
+	if n.cfg.PublicFeed != nil {
+		public, err = bind.Listen(ctx, "tcp", n.cfg.PublicFeedAddr)
+		if err != nil {
+			return fmt.Errorf("binding public feed listener: %w", errors.Join(err, listener.Close()))
+		}
+	}
 
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 
-	done := make(chan error, 1)
+	const maxListeners = 2
 
-	go func() {
-		defer stop()
+	done := make(chan error, maxListeners)
+	serve := func(address string, listener net.Listener, start func(context.Context, net.Listener) error) {
+		log.Info("Serving news feed on " + address)
 
-		done <- n.cfg.Feed.Serve(ctx, listener)
-	}()
+		go func() {
+			defer stop()
+
+			done <- start(ctx, listener)
+		}()
+	}
+
+	serve(n.cfg.FeedAddr, listener, n.cfg.Feed.Serve)
+
+	if public != nil {
+		serve(n.cfg.PublicFeedAddr, public, n.cfg.PublicFeed.Serve)
+	}
 
 	err = n.runLoop(ctx, log)
 
 	stop()
+
+	if public != nil {
+		err = errors.Join(err, <-done)
+	}
 
 	return errors.Join(err, <-done)
 }

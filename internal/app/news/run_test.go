@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"io"
 	"mynews/internal/pkg/config"
+	"mynews/internal/pkg/feed"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/metrics"
 	"mynews/internal/pkg/storage"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -60,11 +64,83 @@ func listenForTest(t *testing.T, address string) net.Listener {
 	return listener
 }
 
+const localBind = "127.0.0.1:0"
+
+func dualFeed(t *testing.T, address, public string) *News {
+	t.Helper()
+
+	bind := netip.MustParseAddrPort(address)
+	target := feed.NewPrivate(bind.Addr(), bind.Port())
+	news := runner(t, filepath.Join(t.TempDir(), "state"), target, nil)
+	t.Cleanup(func() { closeRunner(t, news) })
+
+	news.cfg.Feed, news.cfg.FeedAddr = target, address
+	news.cfg.PublicFeed, news.cfg.PublicFeedAddr = target.EnablePublic(netip.Addr{}), public
+
+	err := target.Restore(filepath.Join(t.TempDir(), "mirror"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return news
+}
+
+func TestPublicBindFailure(t *testing.T) {
+	t.Parallel()
+
+	private := listenForTest(t, localBind)
+
+	public := listenForTest(t, localBind)
+	defer func() { _ = public.Close() }()
+
+	address := private.Addr().String()
+	news := dualFeed(t, address, public.Addr().String())
+
+	var polled atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		polled.Store(true)
+	}))
+	defer upstream.Close()
+
+	source := openSource()
+	source.URL = upstream.URL
+	news.cfg.Apps[0].Sources = []*config.Source{source}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	_ = private.Close()
+
+	err := news.Run(ctx, logger.New(logger.Error))
+	if err == nil || polled.Load() {
+		t.Fatalf("expected failure before polling: %v", err)
+	}
+
+	_ = listenForTest(t, address).Close()
+}
+
 func TestHostedFeedLifecycle(t *testing.T) {
 	t.Parallel()
 
-	listener := listenForTest(t, "127.0.0.1:0")
-	address := listener.Addr().String()
+	listener := listenForTest(t, localBind)
+	news := hostedNews(t).news
+	news.cfg.FeedAddr = listener.Addr().String()
+	checkLifecycle(t, news, listener)
+}
+
+func TestPublicFeedLifecycle(t *testing.T) {
+	t.Parallel()
+
+	private := listenForTest(t, localBind)
+	public := listenForTest(t, localBind)
+	news := dualFeed(t, private.Addr().String(), public.Addr().String())
+	checkLifecycle(t, news, private, public)
+}
+
+func checkLifecycle(t *testing.T, news *News, listeners ...net.Listener) {
+	t.Helper()
+
 	started := make(chan struct{}, 1)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -74,8 +150,6 @@ func TestHostedFeedLifecycle(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	news := hostedNews(t).news
-	news.cfg.FeedAddr = address
 	source := openSource()
 	source.URL = upstream.URL
 	news.cfg.Apps[0].Sources = []*config.Source{source}
@@ -84,13 +158,19 @@ func TestHostedFeedLifecycle(t *testing.T) {
 	defer cancel()
 
 	done := make(chan error, 1)
-	_ = listener.Close()
+
+	for _, listener := range listeners {
+		_ = listener.Close()
+	}
 
 	go func() { done <- news.Run(ctx, logger.New(logger.Error)) }()
 
 	select {
 	case <-started:
-		checkHostedResponse(t, address)
+		for _, listener := range listeners {
+			checkHostedResponse(t, listener.Addr().String())
+		}
+
 	case err := <-done:
 		t.Fatalf("run stopped before polling: %v", err)
 	}
@@ -103,7 +183,9 @@ func TestHostedFeedLifecycle(t *testing.T) {
 	}
 
 	// A second bind proves the server released its listener.
-	_ = listenForTest(t, address).Close()
+	for _, listener := range listeners {
+		_ = listenForTest(t, listener.Addr().String()).Close()
+	}
 }
 
 func checkHostedResponse(t *testing.T, address string) {

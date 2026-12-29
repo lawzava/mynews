@@ -219,8 +219,62 @@ clients behind a proxy or NAT, can read every mirrored source's stories and
 links. Forwarded headers are ignored. Do not proxy or publicly route this port.
 Keep logs and state private: runtime errors can include source URLs. Remove both
 flags and the port mapping and restart to disable. The `private-feed` queue and
-`<storage>.private-feed.json` history persist separately from the public feed.
+`<storage>.private-feed.json` history persist separately from a `feed` app.
 Re-enabling the mirror can expose old stories to a new peer.
+
+### Sanitized public listener on the private mirror
+
+**Anyone can read the retained history and future stories from every mirrored
+source.** Review the history and sources before enabling this. Keep the two
+private flags and the local adapter unchanged. Add `-public-feed-addr IP:port`
+once to the same process, optionally with `-public-feed-proxy IP`. Validate first:
+
+```sh
+mynews -config ./config.json -private-feed-addr 127.0.0.1:8800 -private-feed-peer 127.0.0.1 \
+  -public-feed-addr 127.0.0.1:3000 -public-feed-proxy 127.0.0.1 -validate
+```
+
+Use literal addresses and distinct nonzero ports for both feeds and metrics.
+Remove `-validate` to start. Route HTTPS only to the new listener. Never forward
+the private or metrics ports. Both feed listeners bind before polling. The public
+view adds no polling, delivery queue or disk file. It renders JSON v1 and RSS
+from the private snapshot at startup and after each update, retaining the same
+IDs, order and deduplication within the latest 500 stories.
+IDs derive from the original link and can reflect query values. They are
+identifiers, not a way to anonymize sensitive links.
+
+Article links retain only the HTTP(S) scheme, host, optional port and path.
+Userinfo, queries and fragments are not published. Ambiguous or unsafe links
+can cause a story to be omitted. Query-dependent links may break or point to
+the same page. Treat titles and summaries as plain text. Suspected URL-bearing
+fields are replaced with `Story` or an omitted summary, sometimes even for
+ordinary punctuation. This is **not a general PII or secret filter**. Hostnames,
+path tokens and personal information in prose can still be public.
+
+Only exact `GET` and `HEAD` requests to `/feed.json` and `/feed.xml` read data.
+Do not append a query, even `?`. Cross-origin reads are open without credentials.
+`ETag` and `Retry-After` are exposed. A CORS `OPTIONS` preflight permits
+`If-None-Match` for conditional reads (`304` on a match).
+
+The origin limits reads and preflights together to 60 requests per IPv4 address
+or IPv6 /64 per fixed minute, independent of the private listener. It tracks
+up to 4,096 client budgets and
+returns `429` with `Retry-After` for excess requests or new IPs when full.
+Set `-public-feed-proxy` only to a single trusted TCP peer that always appends
+its direct client's IP to `X-Forwarded-For` (for example, Traefik). Only that
+peer's rightmost literal is used. Missing or invalid values and other peers
+use the socket IP. Without this flag all clients behind a proxy share its limit.
+Neither `Forwarded` nor `X-Real-IP` is trusted.
+Recheck the proxy IP after replacing the proxy. If it changes, update the flag
+before another host can inherit the trusted address.
+
+Success responses allow 60 seconds of browser caching and 300 seconds in
+shared caches, with up to 60 seconds stale during revalidation or 300 on error
+where supported. Errors use `no-store`. These headers do not install a proxy
+cache. Cache hits do not reach the origin limiter. To roll back, remove the
+public route and both public flags, then restart. Leave the private state in
+place. Purge any shared caches you control. Copies already downloaded cannot
+be recalled.
 
 ### Feed-only companion
 

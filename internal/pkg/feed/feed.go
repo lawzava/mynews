@@ -19,7 +19,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -134,12 +133,16 @@ func decode(reader io.Reader, strict bool) (Document, error) {
 // Feed has a single writer, the delivery loop. Readers see immutable representations
 // and never wait for serialization, disk sync or other readers' network I/O.
 type Feed struct {
+	endpoint
+
 	path    string
 	history Document
-	cache   atomic.Pointer[representations]
-	peers   limiter
-	private *privateAccess
+	public  *Public
 }
+
+// Public is a read-only projection. It has no reference to the original
+// history, on-disk snapshot, or private HTTP cache.
+type Public struct{ endpoint }
 
 // NewPrivate keeps the access policy separate from the public zero value.
 func NewPrivate(peer netip.Addr, port uint16) *Feed {
@@ -148,6 +151,15 @@ func NewPrivate(peer netip.Addr, port uint16) *Feed {
 	target.private = &privateAccess{peer: peer.Unmap(), port: port}
 
 	return &target
+}
+
+// EnablePublic must be called during configuration, before Restore.
+func (f *Feed) EnablePublic(proxy netip.Addr) *Public {
+	f.public = new(Public)
+	f.public.sanitized = true
+	f.public.proxy = proxy.Unmap()
+
+	return f.public
 }
 
 // IsPrivate identifies the in-process mirror that shares notification polling.
@@ -178,13 +190,12 @@ func (f *Feed) Restore(path string) error {
 		return fmt.Errorf("opening feed snapshot: %w", err)
 	}
 
-	cache, err := render(doc)
+	err = f.update(doc, false)
 	if err != nil {
 		return err
 	}
 
-	f.path, f.history = path, doc
-	f.cache.Store(cache)
+	f.path = path
 
 	return nil
 }
@@ -219,18 +230,37 @@ func (f *Feed) Send(ctx context.Context, message broadcast.Story) error {
 	items := slices.Insert(slices.Clone(f.history.Items), idx, item)
 	next := Document{Version: version, Items: items[:min(len(items), maxItems)]}
 
+	return f.update(next, true)
+}
+
+func (f *Feed) update(next Document, persist bool) error {
 	cache, err := render(next)
 	if err != nil {
 		return err
 	}
 
-	err = storage.WriteSnapshot(f.path, next)
-	if err != nil {
-		return fmt.Errorf("writing feed snapshot: %w", err)
+	var projection *representations
+
+	if f.public != nil {
+		projection, err = render(sanitize(next))
+		if err != nil {
+			return err
+		}
+	}
+
+	if persist {
+		err = storage.WriteSnapshot(f.path, next)
+		if err != nil {
+			return fmt.Errorf("writing feed snapshot: %w", err)
+		}
 	}
 
 	f.history = next
 	f.cache.Store(cache)
+
+	if projection != nil {
+		f.public.cache.Store(projection)
+	}
 
 	return nil
 }

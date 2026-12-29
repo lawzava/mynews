@@ -62,7 +62,7 @@ func checkFeedFlags(path string) error {
 		switch option.Name {
 		case "create", "import-opml":
 			conflict = true
-		case "config":
+		case configFlag:
 			emptyConfig = strings.TrimSpace(path) == ""
 		}
 	})

@@ -18,6 +18,7 @@ const (
 	storageFlag   = "-storage"
 	validateFlag  = "-validate"
 	createFlag    = "-create"
+	createFalse   = "-create=false"
 	importFlag    = "-import-opml"
 	companionFlag = "-feed-only"
 	companionAddr = "127.0.0.1:8801"
@@ -25,6 +26,10 @@ const (
 	mirrorPeer    = "-private-feed-peer="
 	mirrorBind    = mirrorAddr + "0.0.0.0:8800"
 	mirrorAllow   = mirrorPeer + "172.20.0.1"
+	publicAddr    = "-public-feed-addr="
+	publicProxy   = "-public-feed-proxy="
+	publicBind    = publicAddr + "0.0.0.0:3000"
+	publicTrust   = publicProxy + "192.0.2.1"
 )
 
 func TestMain(m *testing.M) {
@@ -103,7 +108,7 @@ func TestPrivateFeedInvalidFlags(t *testing.T) {
 		{mirrorBind, mirrorAllow, "-" + mirrorAllow},
 		{cliMarker, mirrorBind, mirrorAllow},
 		{storageFlag, mirrorBind, mirrorAllow},
-		{mirrorBind, mirrorAllow, "-create=false"},
+		{mirrorBind, mirrorAllow, createFalse},
 		{mirrorBind, mirrorAllow, importFlag + "="},
 		{mirrorBind},
 		{mirrorAllow},
@@ -134,6 +139,94 @@ func TestPrivateFeedInvalidFlags(t *testing.T) {
 		cli(t, home, false, append(args, configFlag, path, storageFlag, filepath.Join(home, "state"),
 			companionFlag, companionAddr, validateFlag)...)
 	}
+}
+
+func TestPublicFeedOffline(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+	writeFixture(t, path, `{"sources":[{"url":"https://example.org/sensitive"}]}`)
+
+	for _, args := range [][]string{
+		{publicBind},
+		{"-" + publicBind, publicTrust},
+		{"-public-feed-addr", "[::1]:3000", "-public-feed-proxy", "2001:db8::1"},
+	} {
+		output := cli(t, home, true, append(args, configFlag, path, mirrorBind, mirrorAllow, validateFlag)...)
+		if !strings.Contains(output, "1 destinations, 1 sources") || strings.Contains(output, "sensitive") {
+			t.Fatal(output)
+		}
+	}
+
+	files, err := os.ReadDir(home)
+	if err != nil || len(files) != 1 {
+		t.Fatal("public feed validation touched storage")
+	}
+}
+
+func TestPublicFeedInvalidFlags(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+	writeFixture(t, path, `{"metricsAddr":":08000","sources":[{"url":"https://example.org/rss"}]}`)
+	base := []string{configFlag, path, validateFlag}
+
+	for _, args := range [][]string{
+		{publicBind},
+		{publicTrust},
+		{mirrorAllow, publicBind},
+		{mirrorBind, publicBind},
+		{publicBind, companionFlag, companionAddr, storageFlag, filepath.Join(home, "base")},
+	} {
+		cli(t, home, false, append(args, base...)...)
+	}
+
+	base = append(base, mirrorBind, mirrorAllow)
+	for _, args := range [][]string{
+		{publicAddr},
+		{publicTrust},
+		{publicBind, publicProxy},
+		{publicBind, "-" + publicBind},
+		{publicBind, publicTrust, publicTrust},
+		{publicBind, publicAddr},
+		{publicBind, publicProxy, publicTrust},
+		{storageFlag, publicBind},
+		{publicBind, storageFlag, publicTrust},
+		{publicBind, storageFlag, createFlag},
+		{publicBind, "extra"},
+		{cliMarker, publicBind},
+		{publicBind, createFalse},
+		{publicBind, importFlag + "="},
+		{publicBind, validateFlag},
+		{publicBind, storageFlag + "="},
+		{publicBind, configFlag, path},
+		{publicBind, companionFlag, companionAddr},
+		{publicAddr + "127.0.0.1:8800"},
+		{publicAddr + "[::1]:8000"},
+		{publicAddr + "localhost:3000"},
+		{publicAddr + ":3000"},
+		{publicAddr + "127.0.0.1:0"},
+		{publicAddr + "[::1%lo]:3000"},
+		{publicAddr + "224.0.0.1:3000"},
+		{publicAddr + "127.0.0.1:65536"},
+		{publicBind, publicProxy + "0.0.0.0"},
+		{publicBind, publicProxy + "::"},
+		{publicBind, publicProxy + "ff02::1"},
+		{publicBind, publicProxy + "fe80::1%lo"},
+		{publicBind, publicProxy + "192.0.2.1:80"},
+		{publicBind, publicProxy + "192.0.2.1,192.0.2.2"},
+		{publicBind, publicProxy + "sensitive"},
+	} {
+		output := cli(t, home, false, append(base, args...)...)
+		if strings.Contains(output, "sensitive") {
+			t.Fatal(output)
+		}
+	}
+
+	writeFixture(t, path, `{"metricsAddr":":0","sources":[{"url":"https://example.org/rss"}]}`)
+	cli(t, home, false, append(base, publicBind)...)
 }
 
 func TestPrivateFeedConflicts(t *testing.T) {

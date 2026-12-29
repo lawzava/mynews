@@ -4,10 +4,12 @@ package news
 import (
 	"context"
 	"fmt"
+	"io"
 	"mynews/internal/pkg/config"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/metrics"
 	"mynews/internal/pkg/storage"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -43,6 +45,88 @@ func rssFeedWith(items string) string {
 func rssItemXML(title, link string) string {
 	return fmt.Sprintf(`<item><title>%s</title><link>%s</link><pubDate>%s</pubDate></item>`,
 		title, link, time.Now().UTC().Format(time.RFC1123Z))
+}
+
+func listenForTest(t *testing.T, address string) net.Listener {
+	t.Helper()
+
+	var listenCfg net.ListenConfig
+
+	listener, err := listenCfg.Listen(t.Context(), "tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return listener
+}
+
+func TestHostedFeedLifecycle(t *testing.T) {
+	t.Parallel()
+
+	listener := listenForTest(t, "127.0.0.1:0")
+	address := listener.Addr().String()
+	started := make(chan struct{}, 1)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+
+		_, _ = fmt.Fprint(w, rssFeedWith(""))
+	}))
+	defer upstream.Close()
+
+	news := hostedNews(t).news
+	news.cfg.FeedAddr = address
+	source := openSource()
+	source.URL = upstream.URL
+	news.cfg.Apps[0].Sources = []*config.Source{source}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	_ = listener.Close()
+
+	go func() { done <- news.Run(ctx, logger.New(logger.Error)) }()
+
+	select {
+	case <-started:
+		checkHostedResponse(t, address)
+	case err := <-done:
+		t.Fatalf("run stopped before polling: %v", err)
+	}
+
+	cancel()
+
+	err := <-done
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A second bind proves the server released its listener.
+	_ = listenForTest(t, address).Close()
+}
+
+func checkHostedResponse(t *testing.T, address string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/feed.json", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != http.StatusOK || string(body) != `{"version":1,"items":[]}` {
+		t.Fatalf("feed: %s (%v)", body, err)
+	}
 }
 
 // TestStoryAbsentForOneCycleIsNotRebroadcast reproduces the "same stories over

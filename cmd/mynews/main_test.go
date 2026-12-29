@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,5 +117,64 @@ func TestValidateOffline(t *testing.T) {
 		if output := cli(t, home, false, args...); !strings.Contains(output, "HTTP(S)") {
 			t.Fatalf("expected URL validation failure, got %s", output)
 		}
+	}
+}
+
+func TestHostedFeedOptIn(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sources = `"sources":[{"url":"https://example.org/public"}]`
+		target  = `{"broadcastType":"feed",` + sources + `}`
+		addr    = `"feedAddr":"127.0.0.1:8800",`
+		apps    = `"apps":[{` + sources + `},` + target + `]`
+	)
+
+	home := t.TempDir()
+	path := filepath.Join(home, "hosted.json")
+	state := filepath.Join(home, "state")
+	writeFixture(t, state+".feed.json", "corrupt")
+	args := []string{"-config", path, "-storage", state}
+
+	for _, invalid := range []string{
+		`{` + apps + `}`,
+		`{` + addr + sources + `}`,
+		`{` + addr + `"apps":[` + target + `,` + target + `]}`,
+		`{"feedAddr":":80",` + apps + `}`,
+		`{"feedAddr":"127.0.0.1:65536",` + apps + `}`,
+		`{` + addr + `"metricsAddr":"127.0.0.1:8800",` + apps + `}`,
+		`{` + addr + `"metricsAddr":":8800",` + apps + `}`,
+	} {
+		writeFixture(t, path, invalid)
+		cli(t, home, false, append(args, "-validate")...)
+	}
+
+	writeFixture(t, path, `{`+addr+apps+`}`)
+	cli(t, home, true, append(args, "-validate")...)
+
+	if output := cli(t, home, false, args...); !strings.Contains(output, "feed snapshot") {
+		t.Fatal(output)
+	}
+}
+
+func TestFeedBindFailure(t *testing.T) {
+	t.Parallel()
+
+	var config net.ListenConfig
+
+	listener, err := config.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "bind.json")
+	writeFixture(t, path, `{"feedAddr":"`+listener.Addr().String()+`","apps":[{"broadcastType":"feed",
+		"sources":[{"url":"https://example.org/rss"}]}]}`)
+
+	output := cli(t, home, false, "-config", path)
+	if !strings.Contains(output, "binding feed listener") {
+		t.Fatal(output)
 	}
 }

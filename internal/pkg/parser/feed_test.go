@@ -42,6 +42,42 @@ func TestMixedRSS(t *testing.T) {
 	}
 }
 
+func TestCachedFeedLink(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			writer.WriteHeader(http.StatusNotModified)
+
+			return
+		}
+
+		writer.Header().Set("ETag", `"self"`)
+		_, _ = writer.Write([]byte(`<feed xmlns="http://www.w3.org/2005/Atom">
+			<entry><link href="#entry"/><updated>2026-08-26</updated></entry>
+			<entry><link href="?article=1"/><updated>2026-08-26</updated></entry></feed>`))
+	}))
+	defer server.Close()
+
+	for _, path := range []string{"", "/a/../feed.xml"} {
+		checkFeedLink(t, server.URL+path+"?token=signed")
+	}
+}
+
+func checkFeedLink(t *testing.T, address string) {
+	t.Helper()
+
+	cache := parser.NewCache([]string{address})
+
+	for _, replay := range []bool{false, true} {
+		got, err := cache.Fetch(t.Context(), address)
+		if err != nil || got.NotModified != replay || len(got.Items) != 2 ||
+			!got.Items[0].IsFeedLink() || got.Items[1].IsFeedLink() {
+			t.Fatalf("incorrect self-link classification on replay=%t: %v", replay, err)
+		}
+	}
+}
+
 func TestAtomPreferences(t *testing.T) {
 	t.Parallel()
 

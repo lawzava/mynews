@@ -81,7 +81,9 @@ func (n *News) handleStory(
 	}
 
 	filterResult := n.storyPassesSourceFilters(story, source)
-	if !filterResult.matchesSource {
+
+	story = n.storyForTarget(broadcastClient, story, source.URL, filterResult.matchesSource)
+	if story == nil {
 		n.metrics.Filtered.Add(1)
 
 		return false, nil
@@ -131,6 +133,35 @@ func (n *News) handleStory(
 	entry := &digestEntry{Story: message, StoryID: keys.current, Published: story.PublishedAtParsed}
 
 	return n.deliver(ctx, broadcastClient, dig, entry, log)
+}
+
+func (n *News) storyForTarget(
+	target broadcast.Broadcast, story *parser.Item, subscription string, matches bool,
+) *parser.Item {
+	if !matches {
+		return nil
+	}
+
+	if n.cfg.Feed == nil || target != n.cfg.Feed {
+		return story
+	}
+
+	// A far-future timestamp could pin an item in the bounded history.
+	const clockSkew = 5 * time.Minute
+	if story.PublishedAtParsed.After(time.Now().Add(clockSkew)) || story.IsFeedLink() {
+		return nil
+	}
+
+	// Sanitize before deriving the public ID, without changing other targets'
+	// keys. A fragment may point back to the subscription with its private query.
+	public := *story
+
+	public.Link = deliveryURL(story.Link)
+	if normalizeURL(public.Link) == normalizeURL(deliveryURL(subscription)) {
+		return nil
+	}
+
+	return &public
 }
 
 func (n *News) rejectVariant(target broadcast.Broadcast, dig *digest, storyID string) error {

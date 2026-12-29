@@ -184,6 +184,44 @@ the proxy route, port mapping, `feedAddr` and feed app, then restart with the pr
 config. Leave the state files intact. Re-enabling can republish old history and queued
 stories, even after changing sources. Use separate state for a different audience.
 
+### Private feed alongside notifications
+
+To keep Telegram and other notifications running, add both flags to the existing
+process. Check the original destination and source entry counts offline first:
+
+```sh
+mynews -config ./config.json -private-feed-addr 127.0.0.1:8800 -private-feed-peer 127.0.0.1 -validate
+```
+
+Remove `-validate` to start. Use each flag once, with a literal IP and a nonzero
+listener port. Do not combine them with `-feed-only`, `feedAddr` or a feed app.
+The mirror shares each upstream feed fetch and applies the same filters and
+scoring to all apps' sources (or legacy top-level sources). It publishes
+immediately, before digest selection, with one shared mirror deduplication
+queue. With a `reject` error policy, a failed lookup can mark a story seen
+before another route accepts it. The mirror uses feed descriptions only.
+It never downloads articles for summaries. Existing destinations and digests
+stay separate.
+
+If validation fails, run `mynews -config ./config.json -validate` without the
+mirror flags in a private terminal. Its diagnostics can include config values.
+
+For Docker, publish **only** `127.0.0.1:8800:8800`. Inside the container, use
+`-private-feed-addr 0.0.0.0:8800 -private-feed-peer 172.20.0.1`, replacing the
+example bridge address with the actual socket peer seen from the container.
+Point the [local MCP adapter](#paseo-muse-and-local-mcp) directly at
+`http://127.0.0.1:8800/feed.json`. Use a literal IP in `Host`, not `localhost`.
+Both `/feed.json` and `/feed.xml` require that peer and send `private, no-store`
+on success. ETags still work.
+
+**This is not authentication.** Anyone sharing the allowed socket IP, including
+clients behind a proxy or NAT, can read every mirrored source's stories and
+links. Forwarded headers are ignored. Do not proxy or publicly route this port.
+Keep logs and state private: runtime errors can include source URLs. Remove both
+flags and the port mapping and restart to disable. The `private-feed` queue and
+`<storage>.private-feed.json` history persist separately from the public feed.
+Re-enabling the mirror can expose old stories to a new peer.
+
 ### Feed-only companion
 
 Run a second process against the **same config** without editing it. Check the

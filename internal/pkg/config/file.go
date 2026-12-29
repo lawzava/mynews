@@ -103,35 +103,44 @@ func fromFile(configFilePath, storageFilePath string, log *logger.Log) (*Config,
 }
 
 func readConfigFile(configFilePath string, log *logger.Log) (*fileStructure, error) {
+	var file fileStructure
+
+	err := decodeConfigFile(configFilePath, log, &file)
+	if err != nil {
+		return nil, err
+	}
+
+	return &file, nil
+}
+
+func decodeConfigFile(configFilePath string, log *logger.Log, dest any) error {
 	_, err := os.Stat(configFilePath)
 	if os.IsNotExist(err) {
 		log.Warn(fmt.Sprintf("File '%s' does not exist", configFilePath))
 
-		return nil, fmt.Errorf("file '%s' does not exist: %w", configFilePath, err)
+		return fmt.Errorf("file '%s' does not exist: %w", configFilePath, err)
 	}
 
 	configFile, err := os.Open(configFilePath)
 	if err != nil {
-		return nil, fmt.Errorf("opening config file: %w", err)
+		return fmt.Errorf("opening config file: %w", err)
 	}
 
 	defer func() { _ = configFile.Close() }()
 
-	var file fileStructure
-
 	jsonParser := json.NewDecoder(configFile)
 	jsonParser.DisallowUnknownFields()
 
-	err = jsonParser.Decode(&file)
+	err = jsonParser.Decode(dest)
 	if err != nil {
-		return nil, fmt.Errorf("decoding config file: %w", err)
+		return fmt.Errorf("decoding config file: %w", err)
 	}
 
 	if !errors.Is(jsonParser.Decode(new(any)), io.EOF) {
-		return nil, fmt.Errorf("%w: trailing data", errInvalidConfig)
+		return fmt.Errorf("%w: trailing data", errInvalidConfig)
 	}
 
-	return &file, nil
+	return nil
 }
 
 func durationOr(value string, fallback time.Duration) (time.Duration, error) {

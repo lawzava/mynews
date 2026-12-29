@@ -1,4 +1,4 @@
-// Package feed publishes a bounded, public projection of delivered stories.
+// Package feed publishes a bounded projection of delivered stories.
 package feed
 
 import (
@@ -12,6 +12,7 @@ import (
 	"io"
 	"mynews/internal/pkg/broadcast"
 	"mynews/internal/pkg/storage"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -137,9 +138,29 @@ type Feed struct {
 	history Document
 	cache   atomic.Pointer[representations]
 	peers   limiter
+	private *privateAccess
 }
 
-func (*Feed) Name() string { return "feed" }
+// NewPrivate keeps the access policy separate from the public zero value.
+func NewPrivate(peer netip.Addr, port uint16) *Feed {
+	var target Feed
+
+	target.private = &privateAccess{peer: peer.Unmap(), port: port}
+
+	return &target
+}
+
+// IsPrivate identifies the in-process mirror that shares notification polling.
+func (f *Feed) IsPrivate() bool { return f.private != nil }
+
+// Name separates both the delivery queue and the on-disk history by audience.
+func (f *Feed) Name() string {
+	if f.IsPrivate() {
+		return "private-feed"
+	}
+
+	return "feed"
+}
 
 func (f *Feed) Restore(path string) error {
 	doc := Document{Version: version, Items: []*Item{}}

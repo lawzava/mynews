@@ -21,6 +21,10 @@ const (
 	importFlag    = "-import-opml"
 	companionFlag = "-feed-only"
 	companionAddr = "127.0.0.1:8801"
+	mirrorAddr    = "-private-feed-addr="
+	mirrorPeer    = "-private-feed-peer="
+	mirrorBind    = mirrorAddr + "0.0.0.0:8800"
+	mirrorAllow   = mirrorPeer + "172.20.0.1"
 )
 
 func TestMain(m *testing.M) {
@@ -55,6 +59,101 @@ func cli(t *testing.T, home string, success bool, args ...string) string {
 	}
 
 	return string(output)
+}
+
+func TestPrivateFeedOffline(t *testing.T) {
+	t.Parallel()
+
+	const data = `{"apps":[{"broadcastType":"telegram","telegramBotAPIToken":"sensitive","telegramChatID":"a",
+		"sources":[{"url":"https://example.org/sensitive"},{"url":"https://example.org/sensitive"}]},
+		{"sources":[{"url":"https://example.org/rss"}]}]}`
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+	writeFixture(t, path, data)
+
+	output := cli(t, home, true, configFlag, path, validateFlag, mirrorBind, mirrorAllow)
+	if !strings.Contains(output, "2 destinations") || !strings.Contains(output, "3 sources") ||
+		strings.Contains(output, "sensitive") {
+		t.Fatal(output)
+	}
+
+	cli(t, home, false, mirrorBind, mirrorAllow, createFlag)
+
+	files, err := os.ReadDir(home)
+	if err != nil || len(files) != 1 {
+		t.Fatal("mirror validation touched storage")
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != data {
+		t.Fatal("mirror validation changed the config")
+	}
+}
+
+func TestPrivateFeedInvalidFlags(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+	writeFixture(t, path, `{"sources":[{"url":"https://example.org/rss"}]}`)
+
+	for _, args := range [][]string{
+		{mirrorBind, mirrorAllow, mirrorBind},
+		{mirrorBind, mirrorAllow, "-" + mirrorAllow},
+		{cliMarker, mirrorBind, mirrorAllow},
+		{storageFlag, mirrorBind, mirrorAllow},
+		{mirrorBind, mirrorAllow, "-create=false"},
+		{mirrorBind, mirrorAllow, importFlag + "="},
+		{mirrorBind},
+		{mirrorAllow},
+		{mirrorAddr, mirrorPeer},
+		{mirrorBind, mirrorPeer},
+		{mirrorAddr, mirrorAllow},
+		{mirrorAddr + "localhost:8800", mirrorAllow},
+		{mirrorAddr + "127.0.0.1:0", mirrorAllow},
+		{mirrorAddr + "224.0.0.1:8800", mirrorAllow},
+		{mirrorAddr + "[::1%lo]:8800", mirrorAllow},
+		{mirrorBind, mirrorPeer + "fe80::1%eth0"},
+		{mirrorBind, mirrorPeer + "fe80::1"},
+		{mirrorBind, mirrorPeer + "0.0.0.0"},
+		{mirrorBind, mirrorPeer + "::"},
+		{mirrorBind, mirrorPeer + "224.0.0.1"},
+		{mirrorBind, mirrorPeer + "::ffff:0.0.0.0"},
+		{mirrorBind, mirrorPeer + "255.255.255.255"},
+		{mirrorBind, mirrorPeer + "127.0.0.1,172.20.0.1"},
+		{mirrorBind, mirrorPeer + "sensitive"},
+	} {
+		output := cli(t, home, false, append(args, configFlag, path, validateFlag)...)
+		if strings.Contains(output, "sensitive") {
+			t.Fatal(output)
+		}
+	}
+
+	for _, args := range [][]string{{mirrorBind}, {mirrorAllow}, {mirrorBind, mirrorAllow}} {
+		cli(t, home, false, append(args, configFlag, path, storageFlag, filepath.Join(home, "state"),
+			companionFlag, companionAddr, validateFlag)...)
+	}
+}
+
+func TestPrivateFeedConflicts(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	path := filepath.Join(home, "config.json")
+
+	for _, extra := range []string{
+		`"feedAddr":""`, `"feedAddr":null`, `"metricsAddr":":8800"`, `"broadcastType":"feed"`,
+		`"feedAddr":"127.0.0.1:8801","broadcastType":"FEED"`, `"ignoreSensitive":"sensitive"`,
+		`"sleepDurationBetweenBroadcasts":"sensitive"`,
+	} {
+		writeFixture(t, path, `{`+extra+`,"sources":[{"url":"https://example.org/rss"}]}`)
+
+		output := cli(t, home, false, mirrorBind, mirrorAllow, configFlag, path, validateFlag)
+		if strings.Contains(output, "sensitive") {
+			t.Fatal(output)
+		}
+	}
 }
 
 func writeFixture(t *testing.T, path, text string) {

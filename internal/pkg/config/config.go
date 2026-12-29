@@ -109,6 +109,7 @@ func conflictingModes(createSample, validateOnly bool, importOPML string) bool {
 func New(log *logger.Log) (*Config, error) {
 	var (
 		configFileLocation, storageFileLocation, importOPML, feedAddr string
+		privateAddr, privatePeer                                      string
 		createSample, validateOnly                                    bool
 	)
 
@@ -121,10 +122,16 @@ func New(log *logger.Log) (*Config, error) {
 	flag.BoolVar(&createSample, "create", false, `Creates a sample config file.`)
 	flag.BoolVar(&validateOnly, "validate", false, "Check the config without starting mynews or reading state.")
 	flag.StringVar(&importOPML, "import-opml", "", "Path to an OPML file to import feeds from into a new config.")
-	flag.StringVar(&feedAddr, "feed-only", "", "Serve all configured sources on IP:port using isolated -storage PATH.")
+	flag.StringVar(&feedAddr, feedOnlyFlag, "", "Serve all configured sources on IP:port using isolated -storage PATH.")
+	flag.StringVar(&privateAddr, privateAddrFlag, "", "Mirror notifications on IP:port with -private-feed-peer.")
+	flag.StringVar(&privatePeer, privatePeerFlag, "", "Allow one socket peer IP on -private-feed-addr.")
 	flag.Parse()
 
-	switch feedOnlyFlags() {
+	if countFlag(privateAddrFlag)+countFlag(privatePeerFlag) != 0 {
+		return privateFeedCLI(configFileLocation, storageFileLocation, privateAddr, privatePeer, validateOnly, log)
+	}
+
+	switch countFlag(feedOnlyFlag) {
 	case 0: // ordinary notification mode
 	case 1:
 		return feedOnlyCLI(configFileLocation, storageFileLocation, feedAddr, validateOnly, log)
@@ -132,11 +139,15 @@ func New(log *logger.Log) (*Config, error) {
 		return nil, errFeedAddr
 	}
 
+	return regularCLI(configPath(configFileLocation), storageFileLocation, importOPML, createSample, validateOnly, log)
+}
+
+func regularCLI(configFileLocation, storageFileLocation, importOPML string,
+	createSample, validateOnly bool, log *logger.Log,
+) (*Config, error) {
 	if conflictingModes(createSample, validateOnly, importOPML) {
 		return nil, errMode
 	}
-
-	configFileLocation = configPath(configFileLocation)
 
 	if createSample {
 		err := createSampleFile(configFileLocation)
@@ -186,7 +197,7 @@ func loadConfig(configFileLocation, storageFileLocation string, validateOnly boo
 // Only write after recovery: a corrupt or unreadable store must not be reset.
 func (c *Config) PrepareStorage(log *logger.Log) error {
 	if c.Feed != nil {
-		err := c.Feed.Restore(c.StorageFilePath + ".feed.json")
+		err := c.Feed.Restore(c.StorageFilePath + "." + c.Feed.Name() + ".json")
 		if err != nil {
 			return fmt.Errorf("recovering feed snapshot: %w", err)
 		}

@@ -22,12 +22,12 @@ const companionState = "data.json"
 
 // Check the original arguments: flag.Parse stops at a positional argument and
 // can consume a flag as another option's string value. Never fall back to sends.
-func feedOnlyFlags() int {
+func countFlag(key string) int {
 	var count int
 
 	for _, arg := range os.Args[1:] {
 		name, _, _ := strings.Cut(arg, "=")
-		if name == "-feed-only" || name == "--feed-only" {
+		if name == "-"+key || name == "--"+key {
 			count++
 		}
 	}
@@ -36,23 +36,9 @@ func feedOnlyFlags() int {
 }
 
 func feedOnlyCLI(path, base, addr string, validate bool, log *logger.Log) (*Config, error) {
-	var conflict, emptyConfig bool
-
-	flag.Visit(func(option *flag.Flag) {
-		switch option.Name {
-		case "create", "import-opml":
-			conflict = true
-		case "config":
-			emptyConfig = strings.TrimSpace(path) == ""
-		}
-	})
-
-	if conflict || flag.NArg() != 0 {
-		return nil, errFeedMode
-	}
-
-	if emptyConfig {
-		return nil, errFeedConfig
+	err := checkFeedFlags(path)
+	if err != nil {
+		return nil, err
 	}
 
 	cfg, err := feedOnlyConfig(configPath(path), base, addr)
@@ -67,6 +53,29 @@ func feedOnlyCLI(path, base, addr string, validate bool, log *logger.Log) (*Conf
 	}
 
 	return cfg, nil
+}
+
+func checkFeedFlags(path string) error {
+	var conflict, emptyConfig bool
+
+	flag.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "create", "import-opml":
+			conflict = true
+		case "config":
+			emptyConfig = strings.TrimSpace(path) == ""
+		}
+	})
+
+	if conflict || flag.NArg() != 0 {
+		return errFeedMode
+	}
+
+	if emptyConfig {
+		return errFeedConfig
+	}
+
+	return nil
 }
 
 func feedOnlyConfig(path, base, addr string) (*Config, error) {

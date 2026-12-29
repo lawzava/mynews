@@ -92,7 +92,7 @@ func (n *News) send(ctx context.Context, target broadcast.Broadcast, work *attem
 		return n.finish(name, work)
 	}
 
-	entry.Story.Summary = n.storySummary(ctx, entry.Story, log)
+	entry.Story.Summary = n.deliverySummary(ctx, target, entry.Story, log)
 	if ctx.Err() != nil {
 		return fmt.Errorf("preparing delivery: %w", ctx.Err())
 	}
@@ -121,6 +121,18 @@ func (n *News) send(ctx context.Context, target broadcast.Broadcast, work *attem
 	}
 
 	return nil
+}
+
+func (n *News) deliverySummary(
+	ctx context.Context, target broadcast.Broadcast, story broadcast.Story, log *logger.Log,
+) string {
+	// Mirroring must not delay notifications by fetching articles for every
+	// candidate, including those that will never make the digest.
+	if target == n.cfg.Feed && n.cfg.Feed.IsPrivate() {
+		return story.Summary
+	}
+
+	return n.storySummary(ctx, story, log)
 }
 
 func (n *News) throttle(ctx context.Context, target broadcast.Broadcast) {

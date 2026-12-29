@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"mynews/internal/pkg/broadcast"
 	"mynews/internal/pkg/config"
+	"mynews/internal/pkg/feed"
 	"mynews/internal/pkg/logger"
 	"mynews/internal/pkg/metrics"
 	"mynews/internal/pkg/parser"
 	"mynews/internal/pkg/storage"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -951,6 +953,24 @@ func (articleScorer) Summarize(_ context.Context, _, text string) (string, error
 	return "summary " + text, nil
 }
 
+func mirrorCandidates(t *testing.T, instance *News, items []parser.Item) {
+	t.Helper()
+
+	mirror := feed.NewPrivate(netip.MustParseAddr("127.0.0.1"), 8800)
+	instance.cfg.Feed = mirror
+
+	err := mirror.Restore(filepath.Join(t.TempDir(), "mirror.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sendItems(t, instance, mirror, openSource(), items...)
+
+	if instance.metrics.Delivered.Load() != int64(len(items)) {
+		t.Fatal("expected every story in the mirror")
+	}
+}
+
 func TestDigestFetchesOnlyWinners(t *testing.T) {
 	t.Parallel()
 
@@ -972,7 +992,10 @@ func TestDigestFetchesOnlyWinners(t *testing.T) {
 	described := recentItem("winner with description", storyBase+"2")
 	described.Description = htmlDescription
 
-	err := collect(t, instance, recentItem("loser", storyBase), recentItem("winner", storyBase+"1"), described)
+	items := []parser.Item{recentItem("loser", storyBase), recentItem("winner", storyBase+"1"), described}
+	mirrorCandidates(t, instance, items)
+
+	err := collect(t, instance, items...)
 	if err != nil || len(fetched) != 0 {
 		t.Fatalf("premature article request %v: %v", fetched, err)
 	}

@@ -28,6 +28,29 @@ type limiter struct {
 	counts map[netip.Addr]int
 }
 
+type privateAccess struct {
+	peer netip.Addr
+	port uint16
+}
+
+func (a *privateAccess) allows(req *http.Request) bool {
+	remote, err := netip.ParseAddrPort(req.RemoteAddr)
+	if err != nil || remote.Port() == 0 || remote.Addr().Zone() != "" || remote.Addr().Unmap() != a.peer {
+		return false
+	}
+
+	// A browser can resolve an attacker's domain to loopback. Accept only
+	// literal IP authorities, even from the trusted socket peer.
+	host, err := netip.ParseAddrPort(req.Host)
+	if err == nil {
+		return host.Addr().Zone() == "" && host.Port() == a.port
+	}
+
+	host, err = netip.ParseAddrPort(req.Host + ":1")
+
+	return err == nil && host.Addr().Zone() == ""
+}
+
 // Use only the socket peer. Refuse new peers when full instead of evicting
 // active counters and letting a rotating set of clients reset the limit.
 func (l *limiter) retryAfter(remote string) int {
@@ -62,6 +85,12 @@ func (f *Feed) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	headers.Set("X-Content-Type-Options", "nosniff")
 	headers.Set("Cache-Control", "no-store")
 
+	if f.private != nil && !f.private.allows(req) {
+		writer.WriteHeader(http.StatusForbidden)
+
+		return
+	}
+
 	cache := f.cache.Load()
 
 	var content representation
@@ -91,12 +120,17 @@ func (f *Feed) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if f.private != nil {
+		headers.Set("Cache-Control", "private, no-store")
+	} else {
+		headers.Set("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60, stale-if-error=300")
+	}
+
 	content.write(writer, req)
 }
 
 func (r representation) write(writer http.ResponseWriter, req *http.Request) {
 	headers := writer.Header()
-	headers.Set("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60, stale-if-error=300")
 	headers.Set("ETag", r.tag)
 	headers.Set("Content-Type", r.contentType)
 
@@ -123,6 +157,7 @@ func (f *Feed) Serve(ctx context.Context, listener net.Listener) error {
 	server := &http.Server{ //nolint:exhaustruct // use net/http defaults outside the explicit limits
 		Handler: f, ReadHeaderTimeout: headerTimeout, ReadTimeout: headerTimeout,
 		WriteTimeout: writeTimeout, IdleTimeout: idleTimeout, MaxHeaderBytes: headerBytes,
+		DisableGeneralOptionsHandler: f.private != nil, // check the peer even for OPTIONS *
 	}
 	done := make(chan error, 1)
 

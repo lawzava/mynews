@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,6 +176,92 @@ func checkCaching(t *testing.T, target *feed.Feed, path, tag string) {
 	cached := request(t, target, http.MethodGet, path, "W/"+tag)
 	if cached.Code != http.StatusNotModified || cached.Body.Len() != 0 {
 		t.Fatal("cache miss")
+	}
+}
+
+const (
+	localHost = "127.0.0.1:8800"
+	peerIP    = "172.20.0.1"
+	socket    = peerIP + ":41000"
+)
+
+func TestPrivateFeedAccess(t *testing.T) {
+	t.Parallel()
+
+	target := feed.NewPrivate(netip.MustParseAddr(peerIP), 8800)
+
+	err := target.Restore(filepath.Join(t.TempDir(), "mirror"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, jsonPath, nil)
+	req.Host = localHost
+	req.Header.Set("X-Forwarded-For", peerIP)
+	req.Header.Set("Forwarded", "for="+peerIP)
+	req.Header.Set("If-None-Match", "*")
+
+	for _, remote := range []string{"", peerIP, "172.20.0.2:4000", peerIP + ":0", "[::ffff:172.20.0.1%lo]:41000"} {
+		req.RemoteAddr = remote
+		expectForbidden(t, target, req)
+	}
+
+	req.RemoteAddr = socket
+
+	for _, host := range []string{"", "localhost:8800", "example.org", "127.0.0.1:80", "[::1%lo]:8800", "127.0.0.1:"} {
+		req.Host = host
+		expectForbidden(t, target, req)
+	}
+
+	for range 60 {
+		expectForbidden(t, target, req)
+	}
+
+	req.Method, req.URL.Path = http.MethodPost, "/missing"
+	expectForbidden(t, target, req)
+
+	for _, path := range []string{jsonPath, xmlPath} {
+		checkPrivateCaching(t, target, path)
+	}
+}
+
+func expectForbidden(t *testing.T, target *feed.Feed, req *http.Request) {
+	t.Helper()
+
+	rec := httptest.NewRecorder()
+	target.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden || rec.Body.Len() != 0 || rec.Header().Get("Cache-Control") != "no-store" ||
+		rec.Header().Get("ETag") != "" || rec.Header().Get("Retry-After") != "" {
+		t.Fatalf("%q %q: %d %v", req.Host, req.RemoteAddr, rec.Code, rec.Header())
+	}
+}
+
+func checkPrivateCaching(t *testing.T, target *feed.Feed, path string) {
+	t.Helper()
+
+	const policy = "private, no-store"
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	req.Host, req.RemoteAddr = localHost, "[::ffff:172.20.0.1]:41000"
+	req.Header.Set("X-Forwarded-For", "192.0.2.1")
+
+	rec := httptest.NewRecorder()
+	target.ServeHTTP(rec, req)
+
+	tag := rec.Header().Get("ETag")
+	if rec.Code != http.StatusOK || rec.Body.Len() == 0 || tag == "" || rec.Header().Get("Cache-Control") != policy {
+		t.Fatalf("private GET: %d %v", rec.Code, rec.Header())
+	}
+
+	req.Header.Set("If-None-Match", tag)
+	req.Host, req.RemoteAddr = "127.0.0.1", socket
+	rec = httptest.NewRecorder()
+	target.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || rec.Header().Get("Cache-Control") != policy ||
+		rec.Header().Get("ETag") != tag {
+		t.Fatalf("private conditional GET: %d %v", rec.Code, rec.Header())
 	}
 }
 

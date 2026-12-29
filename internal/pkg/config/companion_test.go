@@ -3,10 +3,15 @@ package config
 
 import (
 	"fmt"
+	"mynews/internal/pkg/broadcast"
 	"mynews/internal/pkg/logger"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -183,6 +188,101 @@ func TestNormalStorage(t *testing.T) {
 	normal, err := fromFile(path, "unused", logger.New(logger.Error))
 	if err != nil || normal.Feed != nil || normal.StorageFilePath != base || normal.MetricsAddr != ":8000" {
 		t.Fatalf("normal config changed: %v", err)
+	}
+}
+
+func loadMirror(t *testing.T, data, base string) *Config {
+	t.Helper()
+
+	cfg, err := privateFeedConfig(companionFixture(t, data), base, testAddr, "::1")
+	if err != nil || cfg.Feed == nil || cfg.FeedAddr != testAddr || cfg.Feed.Name() != "private-feed" {
+		t.Fatalf("expected private feed: %v", err)
+	}
+
+	return cfg
+}
+
+func TestPrivateFeedTelegram(t *testing.T) {
+	t.Parallel()
+
+	const data = `{"metricsAddr":":8000","scoring":{"enabled":true,"provider":"keyword","interests":["global"]},
+		"sources":[{"url":"ignored"}],"apps":[
+		{"broadcastType":"telegram","telegramBotAPIToken":"first","telegramChatID":"one",
+		 "digest":{"every":"1h","topN":5},"sources":[{"url":"https://example.org/news","interests":["gpu"]}]},
+		{"broadcastType":"telegram","telegramBotAPIToken":"second","telegramChatID":"two",
+		 "sources":[{"url":"https://example.org/news","mustExcludeAnyOf":["sale"]},{"url":"https://example.org/rss"}]}]}`
+
+	base := filepath.Join(t.TempDir(), "primary")
+	cfg := loadMirror(t, data, base)
+
+	original, err := fromFile(companionFixture(t, data), base, logger.New(logger.Error))
+	if err != nil || len(cfg.Apps) != 3 || !reflect.DeepEqual(cfg.Apps[:2], original.Apps) ||
+		cfg.MetricsAddr != original.MetricsAddr || !reflect.DeepEqual(cfg.Scoring, original.Scoring) {
+		t.Fatal("changed Telegram identity, order, digest, metrics or scoring")
+	}
+
+	mirror := cfg.Apps[2]
+	if mirror.Broadcast != cfg.Feed || mirror.Digest != nil || len(mirror.Sources) != 3 ||
+		!slices.Equal(mirror.Sources, slices.Concat(cfg.Apps[0].Sources, cfg.Apps[1].Sources)) {
+		t.Fatal("expected one immediate mirror sharing all original source routes")
+	}
+}
+
+func TestPrivateFeedLegacyRestart(t *testing.T) {
+	t.Parallel()
+
+	base := filepath.Join(t.TempDir(), "primary")
+	data := fmt.Sprintf(legacySettings, base)
+
+	cfg := loadMirror(t, data, "unused")
+	if len(cfg.Apps) != 2 || cfg.Apps[0].Broadcast.Name() != "stdout" || cfg.Apps[1].Sources[0].URL != testURL {
+		t.Fatal("missing legacy destination or mirror")
+	}
+
+	log := logger.New(logger.Error)
+
+	err := cfg.PrepareStorage(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var story broadcast.Story
+
+	story.Title, story.URL = "Private", "https://example.org/story"
+
+	ctx := broadcast.WithDelivery(t.Context(), broadcast.Delivery{ID: strings.Repeat("a", 32), PublishedAt: time.Now()})
+
+	err = cfg.Feed.Send(ctx, story)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A public target on the same store must never restore the mirror's history or queue.
+	public, err := fromFile(companionFixture(t, `{"feedAddr":"127.0.0.1:8800","broadcastType":"feed",
+		"sources":[{"url":"https://example.org/rss"}]}`), base, log)
+	if err != nil || public.Feed.Name() != "feed" {
+		t.Fatalf("expected separate public queue: %v", err)
+	}
+
+	checkHistory(t, public, false)
+	checkHistory(t, loadMirror(t, data, "unused"), true)
+}
+
+func checkHistory(t *testing.T, cfg *Config, want bool) {
+	t.Helper()
+
+	err := cfg.PrepareStorage(logger.New(logger.Error))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/feed.json", nil)
+	req.Host, req.RemoteAddr = testAddr, "[::1]:4000"
+	rec := httptest.NewRecorder()
+	cfg.Feed.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Private") != want {
+		t.Fatalf("history isolation failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

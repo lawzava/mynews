@@ -194,7 +194,7 @@ func gateIn(parent *html.Node, discussion bool, tail *string) bool {
 	for node := range parent.ChildNodes() {
 		if node.Type == html.ElementNode {
 			words := tail
-			if discussion && (matches(node, atom.Div, postClass) || matches(node, atom.Div, commentClass)) {
+			if discussion && discussionProse(node) {
 				words = nil
 			}
 

@@ -266,12 +266,20 @@ export function selectStories(live, library, view, query, domain) {
   });
 }
 
+// The reader keys mounted rows by story identity, even across feed refreshes.
+const recoveredStories = new WeakMap();
+
 function savedStories(live, library) {
   // Old snapshots lost the HN ID. Restore only a matching live link, in memory.
   const links = new Map(live.filter(item => discussion.test(item.url)).map(item => [item.id, item.url]));
   return [...library.saved.values()].map(item => {
     if (item.url !== "https://news.ycombinator.com/item" || !links.has(item.id)) return item;
-    return story({ ...item, url: links.get(item.id) });
+    const url = links.get(item.id);
+    const cached = recoveredStories.get(item);
+    if (cached?.url === url) return cached;
+    const recovered = story({ ...item, url });
+    recoveredStories.set(item, recovered);
+    return recovered;
   }).sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
 }
 

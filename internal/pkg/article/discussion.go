@@ -13,6 +13,12 @@ const (
 	commentClass = "commtext"
 )
 
+func discussionProse(node *html.Node) bool {
+	return node.DataAtom == atom.Title ||
+		matches(node, atom.Span, "titleline") || matches(node, atom.Span, "onstory") ||
+		matches(node, atom.Div, postClass) || matches(node, atom.Div, commentClass)
+}
+
 // Keep each comment in one paragraph, with its author scoped to the row.
 // Return whether there are more pages, without following the link.
 func (s *section) discussion(parent *html.Node, author *string) bool {

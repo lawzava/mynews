@@ -132,10 +132,17 @@ test("legacy HN bookmarks borrow only the matching live discussion link", async 
   const live = parseFeed({ version: 1, items: [{ ...first, title: "Updated title", url }] });
   const item = saved(live);
   assert.deepEqual(item, { ...legacy, url, href: url });
+  assert.strictEqual(saved(live), item);
+  assert.strictEqual(saved([{ ...live[0] }]), item);
   assert.deepEqual(await loadPreview(item, null, async path => {
     assert.equal(path, `/preview/${first.id}`);
     return new Response(null, { status: 502 });
   }), { status: 502 });
+  const changedURL = first.url + "?id=51124671";
+  const changed = saved([{ ...live[0], url: changedURL }]);
+  assert.notStrictEqual(changed, item);
+  assert.deepEqual(changed, { ...legacy, url: changedURL, href: changedURL });
+  assert.equal(item.href, url);
   assert.deepEqual(saved([]), legacy);
   assert.deepEqual(saved([{ ...live[0], id: second.id }]), legacy);
   assert.deepEqual(saved([{ ...live[0], url: third.url }]), legacy);

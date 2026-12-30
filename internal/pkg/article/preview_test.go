@@ -173,6 +173,9 @@ func TestDiscussionGateSignals(t *testing.T) {
 
 	for _, notice := range []string{
 		`<aside><em>Sign in</em> to continue</aside>`,
+		`<title data-paywall>Restricted</title>`,
+		`<span class="titleline"><a class="paywall">Restricted</a></span>`,
+		`<span class="onstory"><em data-paywall>Restricted</em></span>`,
 		`<div class="toptext"><span data-paywall>Restricted</span></div>`,
 		`<div class="commtext"><b class="paywall">Restricted</b></div>`,
 		`<script type="application/ld+json">{"isAccessibleForFree":false}</script>`,
@@ -185,6 +188,30 @@ func TestDiscussionGateSignals(t *testing.T) {
 	const articleBody = `<p>Ordinary readable reporting should still be blocked by a gate.</p>`
 	if ordinary := article.ExtractPreview([]byte(articleBody + page)); len(ordinary.Paragraphs) != 0 {
 		t.Errorf("ordinary article bypassed gate: %+v", ordinary)
+	}
+}
+
+func TestDiscussionTitleGates(t *testing.T) {
+	t.Parallel()
+
+	const content = `<div class="toptext">Why?</div><p>Enough ordinary article text for a preview to appear.</p>`
+
+	for _, title := range []string{
+		`<title>Subscribe to read | Hacker News</title>`,
+		`<span class="titleline"><a>Sign in to continue</a></span>`,
+		`<span class="onstory">on: <a>Subscribers only</a></span>`,
+		`<a href="login">login</a><span class="titleline"><a>To read a book</a></span>`,
+	} {
+		page := []byte(title + content)
+
+		got, _ := article.ExtractDiscussion(page)
+		if !slices.Equal(got.Paragraphs, []string{"Why?"}) {
+			t.Errorf("mistook title for an access notice: %s", title)
+		}
+
+		if ordinary := article.ExtractPreview(page); len(ordinary.Paragraphs) != 0 {
+			t.Errorf("ordinary article bypassed gate: %s", title)
+		}
 	}
 }
 

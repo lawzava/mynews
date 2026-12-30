@@ -20,6 +20,8 @@ import (
 const (
 	fetchTimeout    = 20 * time.Second
 	maxArticleBytes = 4 << 20 // 4 MiB is plenty for an article's HTML
+	styleTag        = "style"
+	breakTag        = "br"
 )
 
 var errBadResponseCode = errors.New("bad response code")
@@ -78,19 +80,30 @@ func appendParagraphs(builder *strings.Builder, node *html.Node, inParagraph boo
 		return
 	}
 
-	switch node.Data {
-	case "nav", "aside", "footer", "script", "style", "template", "noscript", "pre", "picture", "svg",
-		"button", "input", "label", "select", "textarea", "datalist", "output":
+	if nonProse(node.Data) {
 		return
+	}
+
+	switch node.Data {
 	case "p":
 		inParagraph = true
 
 		builder.WriteByte(' ')
-	case "br":
+	case breakTag:
 		builder.WriteByte(' ')
 	}
 
 	for child := range node.ChildNodes() {
 		appendParagraphs(builder, child, inParagraph)
+	}
+}
+
+func nonProse(tag string) bool {
+	switch tag {
+	case "nav", "aside", "footer", "script", styleTag, "template", "noscript", "pre", "picture", "svg",
+		"button", "input", "label", "select", "textarea", "datalist", "output":
+		return true
+	default:
+		return false
 	}
 }

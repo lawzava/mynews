@@ -17,6 +17,7 @@ type representation struct {
 
 type representations struct {
 	json, rss representation
+	links     map[string]string // eligible sanitized URLs, public projection only
 }
 
 func cached(data []byte, contentType string) representation {
@@ -71,7 +72,8 @@ func render(doc Document) (*representations, error) {
 	}
 
 	return &representations{
-		json: cached(data, "application/json; charset=utf-8"),
-		rss:  cached(body, "application/rss+xml; charset=utf-8"),
+		json:  cached(data, "application/json; charset=utf-8"),
+		rss:   cached(body, "application/rss+xml; charset=utf-8"),
+		links: nil,
 	}, nil
 }

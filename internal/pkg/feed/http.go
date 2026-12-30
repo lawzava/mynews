@@ -33,6 +33,7 @@ type limiter struct {
 
 type endpoint struct {
 	cache     atomic.Pointer[representations]
+	previews  *previewStore
 	peers     limiter
 	private   *privateAccess
 	sanitized bool
@@ -137,10 +138,13 @@ func (e *endpoint) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	path := req.URL.RequestURI()
 
 	if e.sanitized {
+		path = req.RequestURI // reject absolute-form targets and all encoded variants
+		if e.serveReader(writer, req) {
+			return
+		}
+
 		headers.Set("Access-Control-Allow-Origin", "*")
 		headers.Set("Access-Control-Expose-Headers", "ETag, Retry-After")
-
-		path = req.RequestURI // reject absolute-form targets and all encoded variants
 	}
 
 	if path != jsonRoute && path != "/feed.xml" {
@@ -149,17 +153,7 @@ func (e *endpoint) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if !allowedMethod(req, e.sanitized) {
-		headers.Set("Allow", readMethods)
-		writer.WriteHeader(http.StatusMethodNotAllowed)
-
-		return
-	}
-
-	if delay := e.peers.retryAfter(e.budgetKey(req)); delay > 0 {
-		headers.Set("Retry-After", strconv.Itoa(delay))
-		writer.WriteHeader(http.StatusTooManyRequests)
-
+	if !e.allowRequest(writer, req, e.sanitized) {
 		return
 	}
 
@@ -172,9 +166,9 @@ func (e *endpoint) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	writeFeed(writer, req, e.cache.Load(), path, e.private != nil)
 }
 
-func allowedMethod(req *http.Request, sanitized bool) bool {
+func allowedMethod(req *http.Request, preflight bool) bool {
 	return req.Method == http.MethodGet || req.Method == http.MethodHead ||
-		(sanitized && req.Method == http.MethodOptions && req.Header.Get("Origin") != "")
+		(preflight && req.Method == http.MethodOptions && req.Header.Get("Origin") != "")
 }
 
 func handlePreflight(writer http.ResponseWriter, req *http.Request) {
@@ -259,6 +253,43 @@ func (e *endpoint) Serve(ctx context.Context, listener net.Listener) error {
 	case err := <-done:
 		return errors.Join(serveError(err), server.Close())
 	}
+}
+
+func (e *endpoint) serveReader(writer http.ResponseWriter, req *http.Request) bool {
+	if strings.HasPrefix(req.URL.Path, previewPrefix) {
+		e.servePreview(writer, req)
+
+		return true
+	}
+
+	reader, ok := readerAssets[req.RequestURI]
+	if ok && e.allowRequest(writer, req, false) {
+		writeReader(writer, req, reader)
+	}
+
+	return ok
+}
+
+func (e *endpoint) allowRequest(writer http.ResponseWriter, req *http.Request, preflight bool) bool {
+	if !allowedMethod(req, preflight) {
+		writer.Header().Set("Allow", readMethods)
+		writer.WriteHeader(http.StatusMethodNotAllowed)
+
+		return false
+	}
+
+	return e.withinBudget(writer, req)
+}
+
+func (e *endpoint) withinBudget(writer http.ResponseWriter, req *http.Request) bool {
+	if delay := e.peers.retryAfter(e.budgetKey(req)); delay > 0 {
+		writer.Header().Set("Retry-After", strconv.Itoa(delay))
+		writer.WriteHeader(http.StatusTooManyRequests)
+
+		return false
+	}
+
+	return true
 }
 
 func (e *endpoint) budgetKey(req *http.Request) netip.Addr {

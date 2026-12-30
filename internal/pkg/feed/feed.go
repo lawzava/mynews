@@ -24,12 +24,13 @@ import (
 )
 
 const (
-	version    = 1
-	maxItems   = 500
-	maxTitle   = 1024
-	maxURL     = 4096
-	maxSummary = 1280
-	idBytes    = 16
+	version      = 1
+	maxItems     = 500
+	maxTitle     = 1024
+	maxURL       = 4096
+	maxSummary   = 1280
+	idBytes      = 16
+	secureScheme = "https"
 	// Covers 500 full-sized items even with six-byte JSON escape sequences.
 	maxDocument = 20 << 20
 )
@@ -50,14 +51,22 @@ type Item struct {
 }
 
 func (item *Item) valid() bool {
-	if len(item.ID) != hex.EncodedLen(idBytes) || item.PublishedAt.IsZero() || item.PublishedAt.Location() != time.UTC ||
+	if !validID(item.ID) || item.PublishedAt.IsZero() || item.PublishedAt.Location() != time.UTC ||
 		len(item.Title) > maxTitle || strings.TrimSpace(item.Title) == "" || len(item.Summary) > maxSummary {
 		return false
 	}
 
-	_, err := hex.DecodeString(item.ID)
+	return validURL(item.URL)
+}
 
-	return err == nil && validURL(item.URL)
+func validID(id string) bool {
+	if len(id) != hex.EncodedLen(idBytes) {
+		return false
+	}
+
+	_, err := hex.DecodeString(id)
+
+	return err == nil
 }
 
 func validURL(raw string) bool {
@@ -67,7 +76,7 @@ func validURL(raw string) bool {
 
 	link, err := url.Parse(raw)
 	if err != nil || link.Hostname() == "" || link.User != nil || strings.HasSuffix(link.Host, ":") ||
-		(link.Scheme != "https" && link.Scheme != "http") {
+		(link.Scheme != secureScheme && link.Scheme != "http") {
 		return false
 	}
 
@@ -158,6 +167,7 @@ func (f *Feed) EnablePublic(proxy netip.Addr) *Public {
 	f.public = new(Public)
 	f.public.sanitized = true
 	f.public.proxy = proxy.Unmap()
+	f.public.previews = newPreviewStore()
 
 	return f.public
 }
@@ -242,10 +252,14 @@ func (f *Feed) update(next Document, persist bool) error {
 	var projection *representations
 
 	if f.public != nil {
-		projection, err = render(sanitize(next))
+		safe := sanitize(next)
+
+		projection, err = render(safe)
 		if err != nil {
 			return err
 		}
+
+		projection.links = previewLinks(safe)
 	}
 
 	if persist {

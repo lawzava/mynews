@@ -276,7 +276,7 @@ func TestPublicMirrorRoutes(t *testing.T) {
 
 	_, public := mirrored(t, filepath.Join(t.TempDir(), "mirror"), netip.Addr{})
 	for _, path := range []string{
-		"/", metricsPath, "/feed.json?", "/feed.xml?x", "/%66eed.xml", "/feed%2Exml", "//feed.xml",
+		"/?", metricsPath, "/feed.json?", "/feed.xml?x", "/%66eed.xml", "/feed%2Exml", "//feed.xml",
 		"/feed.json/", "http://example.org/feed.json",
 	} {
 		rec := request(t, public, http.MethodGet, path, "")

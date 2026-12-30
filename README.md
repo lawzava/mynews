@@ -251,13 +251,45 @@ fields are replaced with `Story` or an omitted summary, sometimes even for
 ordinary punctuation. This is **not a general PII or secret filter**. Hostnames,
 path tokens and personal information in prose can still be public.
 
-Only exact `GET` and `HEAD` requests to `/feed.json` and `/feed.xml` read data.
+Open `/` on the **public listener only** for the embedded reader. Search titles,
+summaries and domains, filter by domain, or switch between All, Unread, Read
+and Saved. A headline opens a preview and marks the story read. The summary
+stays visible until article text replaces it, or remains if the preview fails.
+Use **Aa** for larger text. Close the preview or use Back to return to the
+filtered list. Only **Open original** opens a new tab. Literal IPs and Hacker
+News items missing an ID have no original link. Use the check and bookmark
+buttons to toggle read and saved states. Refresh rechecks `/feed.json`.
+
+Opening or retrying a preview requests `GET /preview/<id>` on the same origin
+with `X-MyNews-Preview: 1`, without credentials or redirects. This header is
+not authentication. Anyone can trigger a server request to an eligible
+publisher in the current public feed. The server uses `safehttp` with the
+sanitized HTTPS link (port 443 only), follows no redirects and allows 8 seconds
+and 2 MiB of HTML. Extraction is best effort, limited to 300 paragraphs and
+64 KiB of plain text. The server caches results in memory for 2 minutes and
+waits 30 seconds after a failed fetch before trying that link again.
+
+The browser stores read IDs and bookmarked story snapshots in local storage
+for this origin, never extracted article text. Read marks and bookmarks remain
+when a story leaves the 500-story feed, but its preview expires.
+Mark a story unread or remove its bookmark to clear that flag. Clearing site
+data removes both histories. They do not sync across devices.
+If storage is full or blocked, changes
+may last only in the open tab. The reader needs no build step or external
+resources. Run its behavior tests with Node 22+:
+
+```sh
+node --test internal/pkg/feed/reader/reader.test.mjs
+```
+
+Only exact `GET` and `HEAD` requests to `/feed.json` and `/feed.xml` read feed data.
 Do not append a query, even `?`. Cross-origin reads are open without credentials.
 `ETag` and `Retry-After` are exposed. A CORS `OPTIONS` preflight permits
 `If-None-Match` for conditional reads (`304` on a match).
 
-The origin limits reads and preflights together to 60 requests per IPv4 address
-or IPv6 /64 per fixed minute, independent of the private listener. It tracks
+The origin limits reads (including reader assets and previews) and preflights together to
+60 requests per IPv4 address or IPv6 /64 per fixed minute, independent of the
+private listener. It tracks
 up to 4,096 client budgets and
 returns `429` with `Retry-After` for excess requests or new IPs when full.
 Set `-public-feed-proxy` only to a single trusted TCP peer that always appends
@@ -268,8 +300,9 @@ Neither `Forwarded` nor `X-Real-IP` is trusted.
 Recheck the proxy IP after replacing the proxy. If it changes, update the flag
 before another host can inherit the trusted address.
 
-Success responses allow 60 seconds of browser caching and 300 seconds in
-shared caches, with up to 60 seconds stale during revalidation or 300 on error
+Reader assets require revalidation. Feed responses allow 60 seconds of browser
+caching and 300 seconds in shared caches, with up to 60 seconds stale during
+revalidation or 300 on error
 where supported. Errors use `no-store`. These headers do not install a proxy
 cache. Cache hits do not reach the origin limiter. To roll back, remove the
 public route and both public flags, then restart. Leave the private state in

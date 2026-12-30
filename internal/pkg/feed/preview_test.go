@@ -124,7 +124,7 @@ func project(t *testing.T, target *Feed, links ...string) {
 		}
 	}
 
-	err := target.update(doc, false)
+	err := target.update(snapshot{Document: doc, Scores: nil}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

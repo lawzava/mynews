@@ -13,6 +13,12 @@
   <header>
     <h1><img src="/icon.svg" width="36" height="36" alt="">My<i>News</i></h1>
     <span id="count" role="status">Loading…</span>
+    <button id="alerts" aria-pressed="false" aria-label="Notifications" title="Notifications" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M5 10a7 7 0 0 1 14 0c0 4 2 6 2 7H3c0-1 2-3 2-7M10 20a2 2 0 0 0 4 0"/>
+      </svg>
+      <span>Alerts</span>
+    </button>
     <button id="refresh" title="Refresh" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v6h-6M20 11a8 8 0 1 0-2 7"/></svg>
       <span>Refresh</span>
@@ -32,13 +38,14 @@
       </label>
     </search>
     <div class="views" role="group" aria-label="Story views">
-      <button value="all" aria-pressed="true">All</button>
-      <button value="unread" aria-pressed="false">Unread</button>
+      <button value="all" aria-pressed="false">All</button>
+      <button value="unread" aria-pressed="true">Unread</button>
       <button value="read" aria-pressed="false">Read</button>
       <button value="saved" aria-pressed="false">Saved</button>
     </div>
     <noscript>Enable JavaScript to read stories or open the <a href="/feed.xml">RSS feed</a>.</noscript>
     <p id="warning" role="alert" hidden></p>
+    <p id="notice" role="status" hidden></p>
     <p id="error" role="alert" hidden></p>
     <ul id="stories" aria-label="Stories"></ul>
     <section id="empty" hidden>
@@ -53,9 +60,13 @@
         <div class="meta">
           <bdi></bdi>
           <time></time>
+          <span class="score" hidden></span>
         </div>
-        <h2><button class="headline" dir="auto" aria-haspopup="dialog" aria-description="Preview and mark read"></button></h2>
-        <p dir="auto"></p>
+        <div class="lead">
+          <img class="thumb" alt="" hidden>
+          <h2><button class="headline" dir="auto" aria-haspopup="dialog" aria-description="Preview and mark read"></button></h2>
+          <div class="copy"></div>
+        </div>
         <div class="actions">
           <button class="read">
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -87,7 +98,7 @@
         </button>
       </div>
       <article class="page">
-        <div class="meta"><bdi></bdi><time></time></div>
+        <div class="meta"><bdi></bdi><time></time><span class="score" hidden></span></div>
         <h2 id="preview-title" dir="auto" tabindex="-1" autofocus></h2>
         <div class="details">
           <span id="progress" role="status"></span>
@@ -96,6 +107,10 @@
             Open original
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
           </a>
+        </div>
+        <div class="lead">
+          <img class="thumb" alt="" hidden>
+          <div class="copy"></div>
         </div>
         <div id="text"></div>
         <p id="truncated" hidden>This preview ends here. The original article may continue.</p>

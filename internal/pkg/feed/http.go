@@ -256,18 +256,30 @@ func (e *endpoint) Serve(ctx context.Context, listener net.Listener) error {
 }
 
 func (e *endpoint) serveReader(writer http.ResponseWriter, req *http.Request) bool {
-	if strings.HasPrefix(req.URL.Path, previewPrefix) {
+	if strings.HasPrefix(req.URL.Path, previewPrefix) || strings.HasPrefix(req.URL.Path, cardPrefix) {
 		e.servePreview(writer, req)
 
 		return true
 	}
 
-	reader, ok := readerAssets[req.RequestURI]
-	if ok && e.allowRequest(writer, req, false) {
+	reader, found := readerAssets[req.RequestURI]
+
+	if req.RequestURI == "/reader.json" {
+		cache := e.cache.Load()
+		if cache == nil {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+
+			return true
+		}
+
+		reader, found = cache.reader, true
+	}
+
+	if found && e.allowRequest(writer, req, false) {
 		writeReader(writer, req, reader)
 	}
 
-	return ok
+	return found
 }
 
 func (e *endpoint) allowRequest(writer http.ResponseWriter, req *http.Request, preflight bool) bool {

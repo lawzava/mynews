@@ -251,23 +251,66 @@ fields are replaced with `Story` or an omitted summary, sometimes even for
 ordinary punctuation. This is **not a general PII or secret filter**. Hostnames,
 path tokens and personal information in prose can still be public.
 
-Open `/` on the **public listener only** for the embedded reader. Search titles,
-summaries and domains, filter by domain, or switch between All, Unread, Read
-and Saved. A headline opens a preview and marks the story read. The summary
-stays visible until article text replaces it, or remains if the preview fails.
+Open `/` on the **public listener only** for the embedded reader. It starts on
+**Unread**. Search titles, summaries and domains, filter by domain, or switch
+between All, Unread, Read and Saved. A headline opens a preview and marks the
+story read. The summary and publisher details can appear even without article text.
 Use **Aa** for larger text. Close the preview or use Back to return to the
 filtered list. Only **Open original** opens a new tab. Literal IPs and Hacker
 News items missing an ID have no original link. Use the check and bookmark
-buttons to toggle read and saved states. Refresh rechecks `/feed.json`.
+buttons to toggle read and saved states.
 
-Opening or retrying a preview requests `GET /preview/<id>` on the same origin
-with `X-MyNews-Preview: 1`, without credentials or redirects. This header is
+The reader revalidates `/reader.json` about once a minute, including in
+background tabs. The tab title counts unread stories across filters. Refresh
+keeps your view, search, scroll position and open preview. A failed refresh
+leaves the previous list in place.
+
+Use the bell to turn **Alerts** on or off. Only turning them on can trigger a
+browser permission prompt. The reader remembers this choice locally and groups
+new unread headlines into one notification per refresh. Clicking it focuses
+the tab and shows Unread. The first successful load sets the baseline. New IDs
+up to 24 hours behind the previous newest story qualify, so a slower source
+can still trigger an alert. Notifications need browser support, a secure
+context and an open tab. Browsers can delay timers or suspend background tabs.
+There is no push service.
+
+Rows show the useful feed summary and, for scored stories delivered after
+the upgrade, the same rounded percentage as Telegram. **This publishes numeric
+ratings** for sanitized stories on `/reader.json`, never scoring reasons.
+The private mirror snapshot now stores optional percentages. Old snapshots
+still load, without guessed scores. Back up the snapshot before upgrading:
+older binaries reject the new field. Neither `/feed.json` nor RSS includes
+ratings on either listener.
+
+As rows approach the viewport the reader asks `/card/<id>` for the publisher,
+distinct page title, description, fallback excerpt and thumbnail. It uses
+public Open Graph, Twitter and HTML metadata. There is no background crawl or
+extra delivery-time fetch. Each visible tab requests at most two cards at a
+time and 30 per rolling minute to leave room for reading. While a row remains
+nearby, the reader retries a temporary failure after a minute, then at most
+every ten minutes. It rechecks a missing thumbnail once after a minute.
+Available text stays visible.
+
+Opening or retrying a preview requests `/preview/<id>`. Both cards and previews
+use same-origin `GET` with `X-MyNews-Preview: 1`, without credentials or
+redirects. This header is
 not authentication. Anyone can trigger a server request to an eligible
 publisher in the current public feed. The server uses `safehttp` with the
 sanitized HTTPS link (port 443 only), follows no redirects and allows 8 seconds
 and 2 MiB of HTML. Extraction is best effort, limited to 300 paragraphs and
-64 KiB of plain text. The server caches results in memory for 2 minutes and
-waits 30 seconds after a failed fetch before trying that link again.
+64 KiB of plain text.
+
+Each card can also fetch one HTTPS image from the page or a CDN. Publishers
+and image hosts see server requests, not browser requests. Images use the same
+public address, port and redirect rules. Queries and fragments are stripped.
+Only JPEG, PNG and GIF up to 2 MiB, 4096 pixels per side and 4,194,304 pixels
+total are eligible. The server checks dimensions before decoding and rejects
+JPEGs with more than 64 scan markers, even if some occur in metadata.
+Decoder reads check the timeout. The server flattens transparency onto white
+and returns a JPEG up to 480 pixels per side, not a remote image URL. The
+3-second image timeout is separate from article text delivery. Pages and
+images share four concurrent fetches, 32 waiting requests and a 64-entry
+memory cache (two minutes for successes, 30 seconds for failures).
 
 The browser stores read IDs and bookmarked story snapshots in local storage
 for this origin, never extracted article text. Read marks and bookmarks remain
@@ -282,12 +325,12 @@ resources. Run its behavior tests with Node 22+:
 node --test internal/pkg/feed/reader/reader.test.mjs
 ```
 
-Only exact `GET` and `HEAD` requests to `/feed.json` and `/feed.xml` read feed data.
+Only exact `GET` and `HEAD` requests to `/feed.json` and `/feed.xml` read the subscription feeds.
 Do not append a query, even `?`. Cross-origin reads are open without credentials.
 `ETag` and `Retry-After` are exposed. A CORS `OPTIONS` preflight permits
 `If-None-Match` for conditional reads (`304` on a match).
 
-The origin limits reads (including reader assets and previews) and preflights together to
+The origin limits reads (including reader assets, cards and previews) and preflights together to
 60 requests per IPv4 address or IPv6 /64 per fixed minute, independent of the
 private listener. It tracks
 up to 4,096 client budgets and
@@ -300,7 +343,8 @@ Neither `Forwarded` nor `X-Real-IP` is trusted.
 Recheck the proxy IP after replacing the proxy. If it changes, update the flag
 before another host can inherit the trusted address.
 
-Reader assets require revalidation. Feed responses allow 60 seconds of browser
+Reader assets and `/reader.json` require revalidation. Only the subscription
+feeds allow cross-origin reads. Feed responses allow 60 seconds of browser
 caching and 300 seconds in shared caches, with up to 60 seconds stale during
 revalidation or 300 on error
 where supported. Errors use `no-store`. These headers do not install a proxy

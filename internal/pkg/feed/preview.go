@@ -16,6 +16,7 @@ import (
 
 const (
 	previewPrefix   = "/preview/"
+	cardPrefix      = "/card/"
 	previewTimeout  = 8 * time.Second
 	previewLifetime = 2 * time.Minute
 	previewCooldown = 30 * time.Second
@@ -45,7 +46,12 @@ func previewLinks(doc Document) map[string]string {
 }
 
 func (e *endpoint) servePreview(writer http.ResponseWriter, req *http.Request) {
-	story, found := strings.CutPrefix(req.RequestURI, previewPrefix)
+	prefix := previewPrefix
+	if strings.HasPrefix(req.URL.Path, cardPrefix) {
+		prefix = cardPrefix
+	}
+
+	story, found := strings.CutPrefix(req.RequestURI, prefix)
 	if !found || !validID(story) {
 		writer.WriteHeader(http.StatusNotFound)
 
@@ -70,10 +76,10 @@ func (e *endpoint) servePreview(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	e.writePreview(writer, req, story)
+	e.writePreview(writer, req, story, prefix == cardPrefix)
 }
 
-func (e *endpoint) writePreview(writer http.ResponseWriter, req *http.Request, story string) {
+func (e *endpoint) writePreview(writer http.ResponseWriter, req *http.Request, story string, card bool) {
 	cache := e.cache.Load()
 	if cache == nil {
 		writer.WriteHeader(http.StatusServiceUnavailable)
@@ -88,25 +94,50 @@ func (e *endpoint) writePreview(writer http.ResponseWriter, req *http.Request, s
 		return
 	}
 
-	entry := e.previews.get(req.Context(), link)
+	entry := e.previews.get(req.Context(), link, false)
 
+	var data []byte
+	if entry != nil {
+		data = entry.body
+		if card && e.cache.Load().links[story] == link {
+			data = e.previews.renderCard(req.Context(), entry)
+		}
+	}
+
+	writeResult(writer, entry, data, e.cache.Load().links[story] == link)
+}
+
+func writeResult(writer http.ResponseWriter, entry *cachedPreview, data []byte, current bool) {
 	switch {
-	case e.cache.Load().links[story] != link: // changed or evicted while fetching
+	case !current: // changed or evicted while fetching
 		writer.WriteHeader(http.StatusNotFound)
 	case entry == nil || entry.expires.IsZero():
 		writer.WriteHeader(http.StatusServiceUnavailable)
-	case entry.body == nil:
+	case data == nil:
 		writer.WriteHeader(http.StatusBadGateway)
 	default:
 		writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = writer.Write(entry.body)
+		_, _ = writer.Write(data)
 	}
 }
 
 type cachedPreview struct {
+	previewContent
+
 	done    chan struct{}
-	body    []byte    // nil for failures
 	expires time.Time // zero while fetching
+}
+
+type previewContent struct {
+	body     []byte // preview JSON or a re-encoded thumbnail
+	card     storyCard
+	imageURL string
+}
+
+func (p *previewContent) empty() bool {
+	var empty storyCard
+
+	return p.body == nil && p.card == empty && p.imageURL == ""
 }
 
 type previewStore struct {
@@ -145,7 +176,7 @@ func (s *previewStore) pruneLocked() string {
 			continue
 		case !now.Before(entry.expires):
 			delete(s.urls, key)
-		case entry.body != nil && (oldest == "" || entry.expires.Before(s.urls[oldest].expires)):
+		case !entry.empty() && (oldest == "" || entry.expires.Before(s.urls[oldest].expires)):
 			oldest = key
 		}
 	}
@@ -154,7 +185,7 @@ func (s *previewStore) pruneLocked() string {
 }
 
 // Deduplicate even when different stories project to the same URL.
-func (s *previewStore) reserve(link string) (*cachedPreview, bool) {
+func (s *previewStore) reserve(link string, thumbnail bool) (*cachedPreview, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -164,7 +195,8 @@ func (s *previewStore) reserve(link string) (*cachedPreview, bool) {
 		return p, false
 	}
 
-	if s.active >= maxFetching || len(s.urls) >= maxPreviews && oldest == "" {
+	// Never occupy all publisher slots with optional images.
+	if s.active >= maxFetching || thumbnail && s.active >= maxFetching-1 || len(s.urls) >= maxPreviews && oldest == "" {
 		return nil, false
 	}
 
@@ -180,8 +212,13 @@ func (s *previewStore) reserve(link string) (*cachedPreview, bool) {
 	return pending, true
 }
 
-func (s *previewStore) get(ctx context.Context, link string) *cachedPreview {
-	entry, fetch := s.reserve(link)
+func (s *previewStore) get(ctx context.Context, link string, thumbnail bool) *cachedPreview {
+	key, timeout := link, previewTimeout
+	if thumbnail {
+		key, timeout = "image:"+link, imageTimeout
+	}
+
+	entry, fetch := s.reserve(key, thumbnail)
 	if !fetch {
 		return s.wait(ctx, entry)
 	}
@@ -190,7 +227,7 @@ func (s *previewStore) get(ctx context.Context, link string) *cachedPreview {
 	// Publish only complete results. A panic must free the slot and wake all
 	// waiters before propagating to net/http.
 	var (
-		body    []byte
+		content previewContent
 		expires time.Time
 	)
 
@@ -201,20 +238,20 @@ func (s *previewStore) get(ctx context.Context, link string) *cachedPreview {
 		s.active--
 
 		if expires.IsZero() {
-			delete(s.urls, link)
+			delete(s.urls, key)
 		}
 
-		entry.body, entry.expires = body, expires
+		entry.previewContent, entry.expires = content, expires
 		close(entry.done)
 	}()
 
-	publisherCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), previewTimeout)
+	publisherCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
-	body = s.fetch(publisherCtx, link)
+	content = s.fetch(publisherCtx, link, thumbnail)
 	expires = time.Now().Add(previewLifetime)
 
-	if body == nil {
+	if content.empty() {
 		expires = time.Now().Add(previewCooldown)
 	}
 
@@ -243,44 +280,60 @@ func (s *previewStore) wait(ctx context.Context, entry *cachedPreview) *cachedPr
 	}
 }
 
-func (s *previewStore) fetch(ctx context.Context, link string) []byte {
+func (s *previewStore) fetch(ctx context.Context, link string, thumbnail bool) previewContent {
+	var content previewContent
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, http.NoBody)
 	if err != nil {
-		return nil
+		return content
 	}
 
 	req.Header.Set("User-Agent", "Mynews/1.0")
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil
+		return content
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	return previewBody(ctx, resp)
+	if thumbnail {
+		content.body = thumbnailBody(ctx, resp)
+
+		return content
+	}
+
+	return previewBody(ctx, resp, req.URL)
 }
 
-func previewBody(ctx context.Context, resp *http.Response) []byte {
+func previewBody(ctx context.Context, resp *http.Response, base *url.URL) previewContent {
+	var content previewContent
+
 	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || kind != "text/html" || resp.StatusCode != http.StatusOK {
-		return nil
+		return content
 	}
 
 	// Transport transparently decompresses gzip before this limit.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTMLBytes+1))
 	if err != nil || len(body) > maxHTMLBytes || ctx.Err() != nil {
-		return nil
+		return content
 	}
 
-	text := article.ExtractPreview(body)
-	if len(text.Paragraphs) == 0 || ctx.Err() != nil {
-		return nil
+	text, meta := article.ExtractPage(body)
+
+	if ctx.Err() != nil {
+		return content
 	}
 
-	data, err := json.Marshal(text)
-	if err != nil {
-		return nil
+	content.imageURL = imageLink(base, meta.Image)
+	content.card = makeCard(meta, text)
+
+	if len(text.Paragraphs) > 0 {
+		data, err := json.Marshal(text)
+		if err == nil {
+			content.body = data
+		}
 	}
 
-	return data
+	return content
 }

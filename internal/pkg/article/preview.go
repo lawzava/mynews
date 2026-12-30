@@ -68,14 +68,31 @@ var restricted = regexp.MustCompile(`(?i)\bisAccessibleForFree["']?\s*:\s*["']?f
 // Fail closed for explicit access restrictions rather than reading a hidden
 // copy, structured data, scripts, or fragments from behind a subscription gate.
 func ExtractPreview(body []byte) Preview {
+	text, _ := ExtractPage(body)
+
+	return text
+}
+
+// ExtractPage reads publisher-provided head metadata separately from prose.
+// Public link cards do not require or imply access to article text.
+func ExtractPage(body []byte) (Preview, Metadata) {
 	var empty Preview
-	if !utf8.Valid(body) || restricted.Match(body) {
-		return empty
+
+	var meta Metadata
+
+	if !utf8.Valid(body) {
+		return empty, meta
 	}
 
 	root, err := html.Parse(bytes.NewReader(body))
-	if err != nil || gated(root) {
-		return empty
+	if err != nil {
+		return empty, meta
+	}
+
+	meta = metadata(root)
+
+	if restricted.Match(body) || gated(root) {
+		return empty, meta
 	}
 
 	var best, document section
@@ -83,7 +100,7 @@ func ExtractPreview(body []byte) Preview {
 		document.scan(child, &best)
 	}
 
-	return best.Preview
+	return best.Preview, meta
 }
 
 // Each section owns only its own paragraphs. Keep the longest useful section
@@ -182,9 +199,9 @@ func accessible(node *html.Node) bool {
 			if restrictedClass.MatchString(attr.Val) {
 				return false
 			}
-		case "itemprop", "property", "name":
+		case "itemprop", propertyAttr, nameAttr:
 			accessField = accessField || strings.EqualFold(attr.Val, "isAccessibleForFree")
-		case "content":
+		case contentAttr:
 			denied = strings.EqualFold(attr.Val, "false")
 		case "data-paywall", "data-paywalled":
 			return false

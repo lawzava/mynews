@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mynews/internal/pkg/broadcast"
 	"mynews/internal/pkg/storage"
 	"net/netip"
@@ -30,6 +31,7 @@ const (
 	maxURL       = 4096
 	maxSummary   = 1280
 	idBytes      = 16
+	percent      = 100
 	secureScheme = "https"
 	// Covers 500 full-sized items even with six-byte JSON escape sequences.
 	maxDocument = 20 << 20
@@ -40,6 +42,25 @@ var errInvalid = errors.New("invalid or incompatible feed snapshot")
 type Document struct {
 	Version int     `json:"version"`
 	Items   []*Item `json:"items"`
+}
+
+// Only the mirror snapshot and reader include ratings. Subscription formats
+// always serialize Document, and older snapshots simply have no ratings.
+type snapshot struct {
+	Document
+
+	Scores map[string]int `json:"scores,omitempty"`
+}
+
+func (s snapshot) project(doc Document) snapshot {
+	next := snapshot{Document: doc, Scores: make(map[string]int)}
+	for _, item := range doc.Items {
+		if value, ok := s.Scores[item.ID]; ok && value >= 0 && value <= percent {
+			next.Scores[item.ID] = value
+		}
+	}
+
+	return next
 }
 
 type Item struct {
@@ -116,24 +137,34 @@ func (doc Document) valid() bool {
 
 // DecodeRemote accepts additive fields from newer v1 publishers.
 func DecodeRemote(reader io.Reader) (Document, error) {
-	return decode(reader, false)
+	doc, err := decode(reader, false)
+
+	return doc.Document, err
 }
 
-func decode(reader io.Reader, strict bool) (Document, error) {
+func decode(reader io.Reader, strict bool) (snapshot, error) {
+	var empty snapshot
+
 	data, err := io.ReadAll(io.LimitReader(reader, maxDocument+1))
 	if err != nil || len(data) > maxDocument || !utf8.Valid(data) {
-		return Document{}, errInvalid
+		return empty, errInvalid
 	}
 
-	var doc Document
+	var doc snapshot
+
+	var target any = &doc.Document
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
+
 	if strict {
+		target = &doc
+
 		decoder.DisallowUnknownFields()
 	}
 
-	if decoder.Decode(&doc) != nil || !errors.Is(decoder.Decode(new(any)), io.EOF) || !doc.valid() {
-		return Document{}, errInvalid
+	if decoder.Decode(target) != nil || !errors.Is(decoder.Decode(new(any)), io.EOF) || !doc.valid() ||
+		len(doc.Scores) != len(doc.project(doc.Document).Scores) {
+		return empty, errInvalid
 	}
 
 	return doc, nil
@@ -145,7 +176,7 @@ type Feed struct {
 	endpoint
 
 	path    string
-	history Document
+	history snapshot
 	public  *Public
 }
 
@@ -185,7 +216,7 @@ func (f *Feed) Name() string {
 }
 
 func (f *Feed) Restore(path string) error {
-	doc := Document{Version: version, Items: []*Item{}}
+	doc := snapshot{Document: Document{Version: version, Items: []*Item{}}, Scores: nil}
 
 	file, err := os.Open(filepath.Clean(path))
 	switch {
@@ -238,13 +269,18 @@ func (f *Feed) Send(ctx context.Context, message broadcast.Story) error {
 	}
 
 	items := slices.Insert(slices.Clone(f.history.Items), idx, item)
-	next := Document{Version: version, Items: items[:min(len(items), maxItems)]}
+	next := f.history.project(Document{Version: version, Items: items[:min(len(items), maxItems)]})
+
+	if (f.IsPrivate() || f.public != nil) && message.Score > 0 && message.Score <= 1 {
+		// Match Telegram's %.0f rounding, including ties and small positives.
+		next.Scores[item.ID] = int(math.RoundToEven(message.Score * percent))
+	}
 
 	return f.update(next, true)
 }
 
-func (f *Feed) update(next Document, persist bool) error {
-	cache, err := render(next)
+func (f *Feed) update(next snapshot, persist bool) error {
+	cache, err := render(next.Document)
 	if err != nil {
 		return err
 	}
@@ -252,14 +288,10 @@ func (f *Feed) update(next Document, persist bool) error {
 	var projection *representations
 
 	if f.public != nil {
-		safe := sanitize(next)
-
-		projection, err = render(safe)
+		projection, err = renderPublic(next)
 		if err != nil {
 			return err
 		}
-
-		projection.links = previewLinks(safe)
 	}
 
 	if persist {

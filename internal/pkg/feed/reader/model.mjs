@@ -2,7 +2,7 @@ const idPattern = /^[0-9a-f]{32}$/i;
 const prefix = "mynews:v1:";
 
 // Treat both the feed and local snapshots as untrusted. Never use stored hrefs.
-function story({ id, title, url, publishedAt, summary = "" }) {
+function story({ id, title, url, publishedAt, summary = "", score }) {
   if (typeof id !== "string" || !idPattern.test(id) ||
       typeof title !== "string" || !title.trim() || title.length > 1024 ||
       typeof summary !== "string" || summary.length > 1280 ||
@@ -22,8 +22,9 @@ function story({ id, title, url, publishedAt, summary = "" }) {
   // story identifier on Hacker News.
   const missingID = domain === "news.ycombinator.com" && /^\/item\/*$/.test(decodeURIComponent(link.pathname));
   const href = numeric || missingID ? "" : link.href;
-  summary = summary.trim();
-  return { id, title, url, publishedAt, domain, href, summary: /^comments$/i.test(summary) ? "" : summary };
+  const item = { id, title, url, publishedAt, domain, href, summary: useful(summary) };
+  if (Number.isInteger(score) && score >= 0 && score <= 100) item.score = score;
+  return item;
 }
 
 export function parseFeed(doc) {
@@ -33,7 +34,7 @@ export function parseFeed(doc) {
   const items = [];
   for (const raw of doc.items) {
     try {
-      items.push(story(raw));
+      items.push(story({ ...raw, score: doc.scores?.[raw.id] }));
     } catch {
       // Browser URL and text validation can reject an individual publisher's story.
       continue;
@@ -45,7 +46,7 @@ export function parseFeed(doc) {
 }
 
 export async function loadFeed(request = fetch) {
-  const response = await request("/feed.json", {
+  const response = await request("/reader.json", {
     mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-cache",
     signal: AbortSignal.timeout(15000),
   });
@@ -53,14 +54,22 @@ export async function loadFeed(request = fetch) {
   return parseFeed(await response.json());
 }
 
-export async function loadPreview(item, signal, request = fetch) {
+function eligible(item) {
+  return item.href.startsWith("https:") && !new URL(item.href).port;
+}
+
+async function publisher(item, route, signal, request) {
   const { id, href } = story(item);
-  if (!href || !href.startsWith("https:") || new URL(href).port) return { status: 404 };
-  const response = await request(`/preview/${id}`, {
+  if (!eligible({ href })) return { status: 404 };
+  return request(`/${route}/${id}`, {
     method: "GET", headers: { "X-MyNews-Preview": "1" },
     mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12000)]) : AbortSignal.timeout(14000),
   });
+}
+
+export async function loadPreview(item, signal, request = fetch) {
+  const response = await publisher(item, "preview", signal, request);
   if (!response.ok) return { status: response.status };
 
   const { paragraphs, truncated } = await response.json() ?? {};
@@ -76,6 +85,170 @@ export async function loadPreview(item, signal, request = fetch) {
   const prose = paragraphs.filter(text => text.trim());
   if (!prose.length) throw new Error("Invalid preview");
   return { paragraphs: prose, truncated };
+}
+
+function useful(value) {
+  if (typeof value !== "string" || value.length > 1280) return "";
+  const text = value.trim();
+  return /^(?:(?:\d+\s+)?comments?|read more|continue reading|discussion)[.…!]?$/i.test(text) ? "" : text;
+}
+
+export async function loadCard(item, request = fetch) {
+  const response = await publisher(item, "card", null, request);
+  if (response.status === 429 || response.status >= 500) throw new Error("Card temporarily unavailable");
+  if (!response.ok) return {};
+  const { site, title, description, excerpt, thumbnail } = await response.json() ?? {};
+  const card = { site: useful(site), title: useful(title), description: useful(description), excerpt: useful(excerpt) };
+  if (typeof thumbnail === "string" && thumbnail.length < 524288 &&
+      /^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]*={0,2}$/.test(thumbnail)) card.thumbnail = thumbnail;
+  return card;
+}
+
+// Fill free slots from the current viewport, not a backlog of scrolled-past
+// stories. Leave half the peer budget for assets, refreshes and previews.
+export class Cards {
+  cache = new Map();
+  pending = new Set();
+  starts = [];
+
+  constructor(load = loadCard, clock = Date.now) {
+    this.load = load;
+    this.clock = clock;
+  }
+
+  get(item) {
+    const entry = this.cache.get(item.id);
+    if (entry?.url === item.url) return entry.card;
+  }
+
+  fill(candidates, apply) {
+    const jobs = [];
+    const now = this.clock();
+    this.starts = this.starts.filter(start => start > now - 60000);
+    for (const item of candidates) {
+      if (this.pending.size >= 2 || this.starts.length >= 30) break;
+      const cached = this.cache.get(item.id);
+      const previous = cached?.url === item.url ? cached : undefined;
+      if (now < previous?.retryAt || this.pending.has(item.id) || !eligible(item)) continue;
+      this.starts.push(now);
+      this.pending.add(item.id);
+      jobs.push(this.load(item).catch(() => undefined).then(result => {
+        this.pending.delete(item.id);
+        // Back off during outages. Once text is available, recheck a missing image only once.
+        let retryAt = Infinity;
+        if (!previous?.card && !result?.thumbnail) {
+          const minutes = !result && previous ? 10 : 1;
+          retryAt = this.clock() + minutes * 60000;
+        }
+        const card = result ?? previous?.card;
+        if (previous?.card && result) {
+          for (const [key, text] of Object.entries(previous.card)) card[key] ||= text;
+        }
+        this.cache.set(item.id, { url: item.url, card, retryAt });
+        if (this.cache.size > 64) this.cache.delete(this.cache.keys().next().value);
+        apply(item, card);
+      }));
+    }
+    return jobs;
+  }
+}
+
+export function copyFor(item, card = {}) {
+  const normalize = value => value.toLowerCase().replace(/[\s.?!…]+$/u, "").replace(/\s+/g, " ");
+  const seen = new Set([normalize(item.title)]);
+  const lines = [];
+  function add(value) {
+    const text = useful(value);
+    if (!text || seen.has(normalize(text))) return false;
+    seen.add(normalize(text));
+    lines.push(text);
+    return true;
+  }
+  add(card.title);
+  const summary = add(item.summary);
+  if (!add(card.description) && !summary) add(card.excerpt);
+  return lines;
+}
+
+// IDs identify arrivals. Allow for publishers polling out of order, but
+// don't notify for a historical import after an empty or restored feed.
+const arrivalWindow = 24 * 60 * 60 * 1000;
+export class FeedUpdates {
+  busy = false;
+  newest = null;
+  seen = new Set();
+
+  constructor(read) { this.read = read; }
+
+  async refresh(load = loadFeed) {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const items = await load();
+      const arrivals = items.filter(item => this.newest !== null &&
+        Date.parse(item.publishedAt) >= this.newest - arrivalWindow &&
+        !this.seen.has(item.id) && !this.read.has(item.id));
+      const baseline = items.length ? 0 : Date.now();
+      this.newest = Math.max(this.newest ?? baseline, ...items.map(item => Date.parse(item.publishedAt)));
+      for (const item of items) {
+        this.seen.delete(item.id);
+        this.seen.add(item.id);
+      }
+      if (this.seen.size > 2000) this.seen = new Set([...this.seen].slice(-1000));
+      return { items, arrivals };
+    } finally {
+      this.busy = false;
+    }
+  }
+}
+
+const alertKey = `${prefix}alerts`;
+export class Alerts {
+  optedIn = false;
+  unavailable = false;
+
+  constructor(api, storage) {
+    this.api = api;
+    this.storage = storage;
+    this.sync(alertKey);
+  }
+
+  sync(key) {
+    if (key !== null && key !== alertKey) return;
+    try { this.optedIn = this.storage?.getItem(alertKey) === "1"; }
+    catch { this.optedIn = false; }
+  }
+
+  get enabled() { return this.optedIn && this.api?.permission === "granted" && !this.unavailable; }
+
+  async toggle() {
+    if (!this.api || this.api.permission === "denied") return;
+    const enable = !this.enabled;
+    try {
+      if (enable && this.api.permission !== "granted" &&
+          await this.api.requestPermission() !== "granted") return;
+      this.optedIn = enable;
+    } catch {
+      this.unavailable = true;
+      return;
+    }
+    try {
+      if (this.optedIn) this.storage?.setItem(alertKey, "1");
+      else this.storage?.removeItem(alertKey);
+    } catch { /* Use the current tab if storage is blocked. */ }
+  }
+
+  send(arrivals, onClick) {
+    if (!this.enabled || !arrivals.length) return;
+    try {
+      const title = arrivals.length === 1 ? "New story" : `${arrivals.length} new stories`;
+      const note = new this.api(`MyNews · ${title}`, {
+        body: arrivals.slice(0, 3).map(item => item.title.slice(0, 120)).join("\n"),
+        tag: `mynews-${arrivals[0].id}`,
+      });
+      note.onclick = () => { note.close(); onClick(); };
+    } catch { this.unavailable = true; }
+  }
 }
 
 export function selectStories(live, library, view, query, domain) {
@@ -144,8 +317,8 @@ export class Library {
       if (!on) this.storage.removeItem(key);
       else if (flag === "read") this.storage.setItem(key, "1");
       else {
-        const { id, title, url, publishedAt, summary } = item;
-        this.storage.setItem(key, JSON.stringify({ id, title, url, publishedAt, summary }));
+        const { id, title, url, publishedAt, summary, score } = item;
+        this.storage.setItem(key, JSON.stringify({ id, title, url, publishedAt, summary, score }));
       }
     } catch {
       this.warning = "Storage is full or blocked. Some changes last only in this tab.";

@@ -16,8 +16,8 @@ type representation struct {
 }
 
 type representations struct {
-	json, rss representation
-	links     map[string]string // eligible sanitized URLs, public projection only
+	json, rss, reader representation
+	links             map[string]string // eligible sanitized URLs, public projection only
 }
 
 func cached(data []byte, contentType string) representation {
@@ -46,6 +46,25 @@ type guid struct {
 	ID        string `xml:",chardata"`
 }
 
+func renderPublic(next snapshot) (*representations, error) {
+	safe := sanitize(next.Document)
+
+	projection, err := render(safe)
+	if err != nil {
+		return nil, err
+	}
+
+	data, err := json.Marshal(next.project(safe))
+	if err != nil {
+		return nil, fmt.Errorf("rendering reader: %w", err)
+	}
+
+	projection.reader = cached(data, projection.json.contentType)
+	projection.links = previewLinks(safe)
+
+	return projection, nil
+}
+
 func render(doc Document) (*representations, error) {
 	data, err := json.Marshal(doc)
 	if err != nil {
@@ -71,9 +90,12 @@ func render(doc Document) (*representations, error) {
 		return nil, fmt.Errorf("rendering RSS: %w", err)
 	}
 
+	var reader representation
+
 	return &representations{
-		json:  cached(data, "application/json; charset=utf-8"),
-		rss:   cached(body, "application/rss+xml; charset=utf-8"),
-		links: nil,
+		json:   cached(data, "application/json; charset=utf-8"),
+		rss:    cached(body, "application/rss+xml; charset=utf-8"),
+		reader: reader,
+		links:  nil,
 	}, nil
 }

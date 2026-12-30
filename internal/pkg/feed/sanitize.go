@@ -10,9 +10,17 @@ import (
 	"unicode/utf8"
 )
 
+type publicDocuments struct {
+	subscriptions, reader Document
+}
+
 // Keep the mirror's IDs, order and history bound. Never edit its item pointers.
-func sanitize(doc Document) Document {
-	out := Document{Version: version, Items: make([]*Item, 0, len(doc.Items))}
+func sanitize(doc Document) publicDocuments {
+	out := publicDocuments{
+		subscriptions: Document{Version: version, Items: make([]*Item, 0, len(doc.Items))},
+		reader:        Document{Version: version, Items: make([]*Item, 0, len(doc.Items))},
+	}
+
 	for _, raw := range doc.Items {
 		link := publicURL(raw.URL)
 		if link == "" {
@@ -28,10 +36,47 @@ func sanitize(doc Document) Document {
 			item.Title = "Story"
 		}
 
-		out.Items = append(out.Items, &item)
+		out.subscriptions.Items = append(out.subscriptions.Items, &item)
+
+		story := &item
+		if thread := discussionURL(raw.URL); thread != "" {
+			linked := item
+			linked.URL = thread
+			story = &linked
+		}
+
+		out.reader.Items = append(out.reader.Items, story)
 	}
 
 	return out
+}
+
+const hnItem = "https://news.ycombinator.com/item?"
+
+var discussion = regexp.MustCompile(`^` + regexp.QuoteMeta(hnItem) + `id=[1-9][0-9]{0,9}$`)
+
+// Require a literal ID field. Parse the entire query as well so an escaped
+// duplicate key or a malformed field cannot hide a second ID.
+func discussionURL(raw string) string {
+	query, ok := strings.CutPrefix(raw, hnItem)
+	if !ok {
+		return ""
+	}
+
+	query, _, _ = strings.Cut(query, "#")
+
+	values, err := url.ParseQuery(query)
+	if err != nil || len(values["id"]) != 1 {
+		return ""
+	}
+
+	for field := range strings.SplitSeq(query, "&") {
+		if discussion.MatchString(hnItem + field) {
+			return hnItem + field
+		}
+	}
+
+	return ""
 }
 
 // Ignore common headline punctuation in the check, not in the published

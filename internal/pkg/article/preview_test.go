@@ -141,3 +141,88 @@ func TestPreviewLimits(t *testing.T) {
 		t.Fatalf("got %d paragraphs, truncated=%t", len(many.Paragraphs), many.Truncated)
 	}
 }
+
+func TestDiscussionLimits(t *testing.T) {
+	t.Parallel()
+
+	const comment = `<tr class="athing comtr"><td><div class="commtext">Short.</div></td></tr>`
+
+	many, _ := article.ExtractDiscussion([]byte("<table>" + strings.Repeat(comment, 301) + "</table>"))
+	if !many.Truncated || len(many.Paragraphs) != 300 {
+		t.Fatalf("got %d comments, truncated=%t", len(many.Paragraphs), many.Truncated)
+	}
+
+	const limit = 64 << 10
+
+	long, _ := article.ExtractDiscussion([]byte(`<div class="toptext">` + strings.Repeat("€", limit) + "</div>"))
+	if !long.Truncated || !slices.Equal(long.Paragraphs, []string{strings.Repeat("€", limit/len("€"))}) {
+		t.Fatal("expected the post to stop at the last complete character within 64 KiB")
+	}
+}
+
+func TestDiscussionGateSignals(t *testing.T) {
+	t.Parallel()
+
+	const page = `<div class="toptext">Why <i>subscribe</i> to read?</div>
+		<table><tr class="athing comtr"><td><div class="commtext c00">I subscribe to read the news.</div></td></tr></table>`
+
+	got, _ := article.ExtractDiscussion([]byte(page))
+	if !slices.Equal(got.Paragraphs, []string{"Why subscribe to read?", "I subscribe to read the news."}) {
+		t.Errorf("mistook user prose for an access notice: %+v", got)
+	}
+
+	for _, notice := range []string{
+		`<aside><em>Sign in</em> to continue</aside>`,
+		`<div class="toptext"><span data-paywall>Restricted</span></div>`,
+		`<div class="commtext"><b class="paywall">Restricted</b></div>`,
+		`<script type="application/ld+json">{"isAccessibleForFree":false}</script>`,
+	} {
+		if blocked, _ := article.ExtractDiscussion([]byte(page + notice)); len(blocked.Paragraphs) != 0 {
+			t.Errorf("ignored access marker %q", notice)
+		}
+	}
+
+	const articleBody = `<p>Ordinary readable reporting should still be blocked by a gate.</p>`
+	if ordinary := article.ExtractPreview([]byte(articleBody + page)); len(ordinary.Paragraphs) != 0 {
+		t.Errorf("ordinary article bypassed gate: %+v", ordinary)
+	}
+}
+
+func TestDiscussionCode(t *testing.T) {
+	t.Parallel()
+
+	const page = `<div class="toptext">Run<pre>echo
+		test</pre>then<code>exit</code>now.<pre hidden>hidden</pre></div>
+		<table><tr class="athing comtr"><td><div class="commtext">
+		<pre><code>ls &amp;&amp; pwd<span hidden>hidden</span></code></pre>
+		<pre style="display: none">hidden</pre><code aria-hidden="true">hidden</code>
+		</div></td></tr></table>`
+
+	got, _ := article.ExtractDiscussion([]byte(page))
+	if !slices.Equal(got.Paragraphs, []string{"Run echo test then exit now.", "ls && pwd"}) {
+		t.Fatalf("unexpected discussion code: %+v", got)
+	}
+}
+
+func TestDiscussionStandaloneComment(t *testing.T) {
+	t.Parallel()
+
+	const row = `<tr class="athing"><td><span class="comhead"><a href="user?id=bob">bob</a></span>
+		<div class="commtext c00">Standalone comment.</div></td></tr>`
+
+	got, _ := article.ExtractDiscussion([]byte(`<table class="fatitem">` + row + `</table><table>` + row + `</table>`))
+	if !slices.Equal(got.Paragraphs, []string{"bob: Standalone comment."}) || got.Truncated {
+		t.Fatalf("unexpected standalone comment: %+v", got)
+	}
+}
+
+func TestDiscussionPagination(t *testing.T) {
+	t.Parallel()
+
+	const page = `<div class="toptext">Question?</div><a class="morelink" href="item?id=2&amp;p=2">More</a>`
+
+	got, _ := article.ExtractDiscussion([]byte(page))
+	if !got.Truncated || !slices.Equal(got.Paragraphs, []string{"Question?"}) {
+		t.Fatalf("expected a partial discussion without pagination text: %+v", got)
+	}
+}

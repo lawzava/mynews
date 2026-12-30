@@ -30,6 +30,38 @@ test("v1 stories keep distinct IDs when public links collapse; no filler or inve
   assert.equal(parseFeed({ version: 1, items: [{ ...third, summary: undefined }] })[0].summary, "");
 });
 
+test("HN discussions keep Open original on preview failure, including saved stories", async () => {
+  const url = first.url + "?id=51122670";
+  const [item] = parseFeed({ version: 1, items: [{ ...first, url }] });
+  const storage = new Storage();
+  new Library(storage).set("saved", item, true);
+  const saved = new Library(storage).saved.get(first.id);
+  for (const story of [item, saved]) {
+    const result = await loadPreview(story, null, async path => {
+      assert.equal(path, `/preview/${first.id}`);
+      return new Response(null, { status: 502 });
+    });
+    assert.deepEqual(result, { status: 502 });
+    assert.equal(story.href, url);
+  }
+});
+
+test("only canonical HN item queries pass feed and saved snapshot validation", () => {
+  const storage = new Storage();
+  for (const url of [
+    ...["", "0", "01", "-1", "+1", "%31", "1.5", "12345678901", "1&id=1", "1&x", "1#", "1#x"]
+      .map(value => `${first.url}?id=${value}`),
+    first.url + "/?id=1", "http://news.ycombinator.com/item?id=1", "https://news.ycombinator.com:443/item?id=1",
+    "https://news.ycombinator.com.evil.org/item?id=1", "https://me@news.ycombinator.com/item?id=1",
+    "https://news.ycombinator.com/%69tem?id=1", "https://news.ycombinator.com/x/../item?id=1",
+  ]) {
+    const item = { ...first, url, href: first.url + "?id=1" };
+    assert.throws(() => parseFeed({ version: 1, items: [item] }), url);
+    storage.set(`mynews:v1:saved:${first.id}`, JSON.stringify(item));
+    assert.equal(new Library(storage).saved.size, 0, url);
+  }
+});
+
 test("reject malformed responses and links outside the public contract", () => {
   for (const bad of [null, {}, { ...document, version: 2 }, { version: 1, items: [first, first] }]) {
     assert.throws(() => parseFeed(bad));
@@ -88,6 +120,27 @@ test("saved records revalidate story data and ignore forged derived fields", () 
     assert.ok(restored.warning);
     assert.equal(restored.saved.size, 0);
   }
+});
+
+test("legacy HN bookmarks borrow only the matching live discussion link", async () => {
+  const storage = new Storage();
+  const [legacy] = parseFeed(document);
+  new Library(storage).set("saved", legacy, true);
+  const library = new Library(storage);
+  const saved = live => selectStories(live, library, "saved", "", "")[0];
+  const url = first.url + "?id=51122670";
+  const live = parseFeed({ version: 1, items: [{ ...first, title: "Updated title", url }] });
+  const item = saved(live);
+  assert.deepEqual(item, { ...legacy, url, href: url });
+  assert.deepEqual(await loadPreview(item, null, async path => {
+    assert.equal(path, `/preview/${first.id}`);
+    return new Response(null, { status: 502 });
+  }), { status: 502 });
+  assert.deepEqual(saved([]), legacy);
+  assert.deepEqual(saved([{ ...live[0], id: second.id }]), legacy);
+  assert.deepEqual(saved([{ ...live[0], url: third.url }]), legacy);
+  assert.deepEqual(saved([{ ...live[0], url: url + "&id=1" }]), legacy);
+  assert.deepEqual(new Library(storage).saved.get(first.id), legacy);
 });
 
 test("stale tabs write only the affected item and flag; sync reads the latest value", () => {

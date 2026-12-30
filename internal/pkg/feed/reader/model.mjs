@@ -1,4 +1,5 @@
 const idPattern = /^[0-9a-f]{32}$/i;
+const discussion = /^https:\/\/news\.ycombinator\.com\/item\?id=[1-9][0-9]{0,9}$/;
 const prefix = "mynews:v1:";
 
 // Treat both the feed and local snapshots as untrusted. Never use stored hrefs.
@@ -7,7 +8,8 @@ function story({ id, title, url, publishedAt, summary = "", score }) {
       typeof title !== "string" || !title.trim() || title.length > 1024 ||
       typeof summary !== "string" || summary.length > 1280 ||
       typeof publishedAt !== "string" || !Number.isFinite(Date.parse(publishedAt)) ||
-      typeof url !== "string" || url.length > 4096 || !/^https?:\/\//i.test(url) || /[\s\\?#]/.test(url)) {
+      typeof url !== "string" || url.length > 4096 || !/^https?:\/\//i.test(url) ||
+      /[\s\\#]/.test(url) || (url.includes("?") && !discussion.test(url))) {
     throw new Error("Invalid story");
   }
   const link = new URL(url);
@@ -18,9 +20,9 @@ function story({ id, title, url, publishedAt, summary = "", score }) {
       /\.(localhost|local)$/.test(domain) || (numeric && !/^https?:\/\/(?:\[|(?:\d+\.){3}\d+)/i.test(url))) {
     throw new Error("Invalid story URL");
   }
-  // Don't navigate to literal IPs. Query stripping also removes the only
-  // story identifier on Hacker News.
-  const missingID = domain === "news.ycombinator.com" && /^\/item\/*$/.test(decodeURIComponent(link.pathname));
+  // Don't navigate to literal IPs or HN items without an ID.
+  const missingID = domain === "news.ycombinator.com" && !link.search &&
+    /^\/item\/*$/.test(decodeURIComponent(link.pathname));
   const href = numeric || missingID ? "" : link.href;
   const item = { id, title, url, publishedAt, domain, href, summary: useful(summary) };
   if (Number.isInteger(score) && score >= 0 && score <= 100) item.score = score;
@@ -253,7 +255,7 @@ export class Alerts {
 
 export function selectStories(live, library, view, query, domain) {
   const source = view === "saved"
-    ? [...library.saved.values()].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
+    ? savedStories(live, library)
     : live;
   const term = query.trim().toLowerCase();
   return source.filter(item => {
@@ -262,6 +264,15 @@ export function selectStories(live, library, view, query, domain) {
     if (view === "read" && !library.read.has(item.id)) return false;
     return !term || [item.title, item.summary, item.domain].some(text => text.toLowerCase().includes(term));
   });
+}
+
+function savedStories(live, library) {
+  // Old snapshots lost the HN ID. Restore only a matching live link, in memory.
+  const links = new Map(live.filter(item => discussion.test(item.url)).map(item => [item.id, item.url]));
+  return [...library.saved.values()].map(item => {
+    if (item.url !== "https://news.ycombinator.com/item" || !links.has(item.id)) return item;
+    return story({ ...item, url: links.get(item.id) });
+  }).sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
 }
 
 // One key per flag and ID. A stale tab cannot overwrite another story or flag.

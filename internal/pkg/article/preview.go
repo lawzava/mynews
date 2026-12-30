@@ -76,6 +76,15 @@ func ExtractPreview(body []byte) Preview {
 // ExtractPage reads publisher-provided head metadata separately from prose.
 // Public link cards do not require or imply access to article text.
 func ExtractPage(body []byte) (Preview, Metadata) {
+	return extractPage(body, false)
+}
+
+// ExtractDiscussion reads a Hacker News item instead of generic article prose.
+func ExtractDiscussion(body []byte) (Preview, Metadata) {
+	return extractPage(body, true)
+}
+
+func extractPage(body []byte, discussion bool) (Preview, Metadata) {
 	var empty Preview
 
 	var meta Metadata
@@ -91,11 +100,19 @@ func ExtractPage(body []byte) (Preview, Metadata) {
 
 	meta = metadata(root)
 
-	if restricted.Match(body) || gated(root) {
+	if restricted.Match(body) || gated(root, discussion) {
 		return empty, meta
 	}
 
 	var best, document section
+	if discussion {
+		if document.discussion(root, nil) {
+			document.Truncated = true
+		}
+
+		return document.Preview, meta
+	}
+
 	for child := range root.ChildNodes() {
 		document.scan(child, &best)
 	}
@@ -165,29 +182,44 @@ var (
 // Inspect access markers even in containers excluded from the preview.
 // Keep only enough overlap for a gate phrase split across inline elements;
 // never collect these nodes as article text or rescan entire subtrees.
-func gated(root *html.Node) bool {
-	const overlap = 32 // longer than the longest whitespace-free gate phrase
-
+func gated(root *html.Node, discussion bool) bool {
 	tail := ""
 
-	for node := range root.Descendants() {
-		if node.Type == html.ElementNode && !accessible(node) {
+	return gateIn(root, discussion, &tail)
+}
+
+// HN users may discuss subscription prompts. Ignore only their words, not
+// structural access markers or notices elsewhere on the page.
+func gateIn(parent *html.Node, discussion bool, tail *string) bool {
+	for node := range parent.ChildNodes() {
+		if node.Type == html.ElementNode {
+			words := tail
+			if discussion && (matches(node, atom.Div, postClass) || matches(node, atom.Div, commentClass)) {
+				words = nil
+			}
+
+			if !accessible(node) || gateIn(node, discussion, words) {
+				return true
+			}
+		} else if node.Type == html.TextNode && gateText(node, tail) {
 			return true
 		}
-
-		if node.Type != html.TextNode || node.Parent.DataAtom == atom.Script || node.Parent.DataAtom == atom.Style {
-			continue
-		}
-
-		text := tail + strings.Join(strings.Fields(node.Data), "")
-		if gate.MatchString(text) {
-			return true
-		}
-
-		tail = text[max(0, len(text)-overlap):]
 	}
 
 	return false
+}
+
+func gateText(node *html.Node, tail *string) bool {
+	const overlap = 32 // longer than the longest whitespace-free gate phrase
+
+	if tail == nil || node.Parent.DataAtom == atom.Script || node.Parent.DataAtom == atom.Style {
+		return false
+	}
+
+	text := *tail + strings.Join(strings.Fields(node.Data), "")
+	*tail = text[max(0, len(text)-overlap):]
+
+	return gate.MatchString(text)
 }
 
 func accessible(node *html.Node) bool {
@@ -228,6 +260,10 @@ func skip(node *html.Node) bool {
 		return true
 	}
 
+	return hiddenNode(node)
+}
+
+func hiddenNode(node *html.Node) bool {
 	for _, attr := range node.Attr {
 		if hidden(attr.Key, attr.Val) {
 			return true

@@ -243,10 +243,11 @@ IDs, order and deduplication within the latest 500 stories.
 IDs derive from the original link and can reflect query values. They are
 identifiers, not a way to anonymize sensitive links.
 
-Article links retain only the HTTP(S) scheme, host, optional port and path.
-Userinfo, queries and fragments are not published. Ambiguous or unsafe links
-can cause a story to be omitted. Query-dependent links may break or point to
-the same page. Treat titles and summaries as plain text. Suspected URL-bearing
+Article links in public `/feed.json` and RSS retain only the HTTP(S) scheme,
+host, optional port and path. They omit userinfo, queries and fragments.
+Ambiguous or unsafe links can cause a story to be omitted. Query-dependent
+links may break or point to the same page. Treat titles and summaries as
+plain text. Suspected URL-bearing
 fields are replaced with `Story` or an omitted summary, sometimes even for
 ordinary punctuation. This is **not a general PII or secret filter**. Hostnames,
 path tokens and personal information in prose can still be public.
@@ -259,6 +260,13 @@ Use **Aa** for larger text. Close the preview or use Back to return to the
 filtered list. Only **Open original** opens a new tab. Literal IPs and Hacker
 News items missing an ID have no original link. Use the check and bookmark
 buttons to toggle read and saved states.
+
+The reader makes one exception to query stripping. For an exact
+`https://news.ycombinator.com/item` link with one positive decimal `id`
+(1 to 10 digits, no leading zeros), `/reader.json` publishes that ID as
+`?id=…`. Cards and previews use the same link. All other parameters and
+fragments are discarded. The preview shows the post and comments as plain
+text, with authors when available. If it fails, use **Open original**.
 
 The reader revalidates `/reader.json` about once a minute, including in
 background tabs. The tab title counts unread stories across filters. Refresh

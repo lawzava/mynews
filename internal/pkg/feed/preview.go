@@ -26,8 +26,7 @@ const (
 	maxHTMLBytes    = 2 << 20
 )
 
-// Only called on the sanitized document, whose URLs have no credentials,
-// query or fragment. In particular an HN item no longer identifies a story.
+// Only called on the sanitized reader document. HN item pages require an ID.
 func previewLinks(doc Document) map[string]string {
 	links := make(map[string]string, len(doc.Items))
 
@@ -35,7 +34,8 @@ func previewLinks(doc Document) map[string]string {
 		u, err := url.Parse(item.URL)
 		if err != nil || u.Scheme != secureScheme || !domain.MatchString(u.Hostname()) ||
 			(u.Port() != "" && u.Port() != "443") ||
-			(strings.EqualFold(u.Hostname(), "news.ycombinator.com") && strings.TrimRight(u.Path, "/") == "/item") {
+			(strings.EqualFold(u.Hostname(), "news.ycombinator.com") && strings.TrimRight(u.Path, "/") == "/item" &&
+				!discussion.MatchString(item.URL)) {
 			continue
 		}
 
@@ -141,14 +141,15 @@ func (p *previewContent) empty() bool {
 }
 
 type previewStore struct {
-	client  *http.Client
-	mu      sync.Mutex
-	active  int
-	urls    map[string]*cachedPreview
-	waiting chan struct{}
+	client   *http.Client
+	hnClient *http.Client
+	mu       sync.Mutex
+	active   int
+	urls     map[string]*cachedPreview
+	waiting  chan struct{}
 }
 
-func newPreviewStore() *previewStore {
+func previewClient(http1Only bool) *http.Client {
 	client := safehttp.Client(previewTimeout)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -156,10 +157,20 @@ func newPreviewStore() *previewStore {
 		transport.MaxIdleConns = maxFetching
 		transport.IdleConnTimeout = previewCooldown
 		transport.MaxResponseHeaderBytes = headerBytes
+
+		// HN returns 419 to Go's HTTP/2 client. Keep the safehttp dialer.
+		if http1Only {
+			transport.Protocols = new(http.Protocols)
+			transport.Protocols.SetHTTP1(true)
+		}
 	}
 
+	return client
+}
+
+func newPreviewStore() *previewStore {
 	return &previewStore{
-		client: client, mu: sync.Mutex{}, active: 0,
+		client: previewClient(false), hnClient: previewClient(true), mu: sync.Mutex{}, active: 0,
 		urls: make(map[string]*cachedPreview), waiting: make(chan struct{}, maxWaiting),
 	}
 }
@@ -290,7 +301,12 @@ func (s *previewStore) fetch(ctx context.Context, link string, thumbnail bool) p
 
 	req.Header.Set("User-Agent", "Mynews/1.0")
 
-	resp, err := s.client.Do(req)
+	client, extract := s.client, article.ExtractPage
+	if !thumbnail && discussion.MatchString(link) {
+		client, extract = s.hnClient, article.ExtractDiscussion
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return content
 	}
@@ -302,10 +318,12 @@ func (s *previewStore) fetch(ctx context.Context, link string, thumbnail bool) p
 		return content
 	}
 
-	return previewBody(ctx, resp, req.URL)
+	return previewBody(ctx, resp, req.URL, extract)
 }
 
-func previewBody(ctx context.Context, resp *http.Response, base *url.URL) previewContent {
+func previewBody(ctx context.Context, resp *http.Response, base *url.URL,
+	extract func([]byte) (article.Preview, article.Metadata),
+) previewContent {
 	var content previewContent
 
 	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -319,7 +337,7 @@ func previewBody(ctx context.Context, resp *http.Response, base *url.URL) previe
 		return content
 	}
 
-	text, meta := article.ExtractPage(body)
+	text, meta := extract(body)
 
 	if ctx.Err() != nil {
 		return content

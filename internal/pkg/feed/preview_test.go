@@ -3,6 +3,7 @@ package feed
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -185,6 +186,173 @@ func TestPreviewProjection(t *testing.T) {
 
 	if calls != 1 {
 		t.Fatalf("got %d publisher requests, want one", calls)
+	}
+}
+
+const (
+	hnPage   = "https://news.ycombinator.com/item"
+	hnThread = hnPage + "?id=51122670"
+)
+
+func TestHackerNewsProjection(t *testing.T) {
+	t.Parallel()
+
+	private := new(Feed)
+	public := private.EnablePublic(netip.Addr{})
+	raw := hnPage + "?token=private&id=51122670#private"
+	project(t, private, raw, hnPage+"?id=2", link+"?id=3")
+
+	checkSubscriptions(t, public.cache.Load())
+
+	reader := httptest.NewRecorder()
+	public.ServeHTTP(reader, previewRequest(t, "/reader.json"))
+
+	var doc Document
+
+	err := json.Unmarshal(reader.Body.Bytes(), &doc)
+	if err != nil || len(doc.Items) != 3 ||
+		doc.Items[0].ID != storyID || doc.Items[0].URL != hnThread || doc.Items[1].URL != hnPage+"?id=2" ||
+		doc.Items[2].URL != link || private.history.Items[0].URL != raw {
+		t.Errorf("unexpected reader projection: %s", reader.Body)
+	}
+}
+
+func checkSubscriptions(t *testing.T, public *representations) {
+	t.Helper()
+
+	for _, body := range []string{string(public.json.data), string(public.rss.data)} {
+		if !strings.Contains(body, hnPage) || strings.ContainsAny(body, "?#") {
+			t.Errorf("unexpected subscription: %s", body)
+		}
+	}
+}
+
+func TestHackerNewsPreviewAndCard(t *testing.T) {
+	t.Parallel()
+
+	private := new(Feed)
+	public := private.EnablePublic(netip.Addr{})
+	project(t, private, hnThread)
+
+	var calls int
+
+	public.previews.hnClient.Transport = publisher(func(req *http.Request) (*http.Response, error) {
+		calls++
+
+		if req.URL.String() != hnThread {
+			t.Errorf("unexpected publisher URL %s", req.URL)
+		}
+
+		return response(http.StatusOK, pageHTML, `<div class="toptext">Which distro?</div>`), nil
+	})
+
+	card := checkPreview(t, public, previewRequest(t, cardRoute), http.StatusOK)
+	preview := checkPreview(t, public, previewRequest(t, route), http.StatusOK)
+
+	if calls != 1 || card.Body.String() != `{"excerpt":"Which distro?"}` ||
+		preview.Body.String() != `{"paragraphs":["Which distro?"],"truncated":false}` {
+		t.Fatalf("got %d calls, card %s, preview %s", calls, card.Body, preview.Body)
+	}
+}
+
+func TestHackerNewsURLBoundary(t *testing.T) {
+	t.Parallel()
+
+	private := new(Feed)
+	public := private.EnablePublic(netip.Addr{})
+
+	for _, raw := range []string{
+		hnPage, hnPage + "?id=", hnPage + "?id=0", hnPage + "?id=001", hnPage + "?id=-1", hnPage + "?id=+1",
+		hnPage + "?id=12345678901", hnPage + "?id=1.2", hnPage + "?id=%31", hnPage + "?id=1&id=2",
+		hnPage + "?id=1&%69d=1", hnPage + "?id=1&bad=%xx", hnPage + "/?id=1", hnPage + "#?id=1",
+		"http://news.ycombinator.com/item?id=1", "https://news.ycombinator.com:443/item?id=1",
+		"https://u@news.ycombinator.com/item?id=1", "https://news.ycombinator.com/%69tem?id=1",
+	} {
+		project(t, private, raw)
+
+		if got := public.cache.Load(); got.links[storyID] != "" || strings.Contains(string(got.reader.data), "?") {
+			t.Errorf("unexpected ID for %q: %s", raw, got.reader.data)
+		}
+	}
+
+	for _, base := range []string{link, hnPage + "s", "https://news.ycombinator.com.example.org/item"} {
+		project(t, private, base+"?id=1#test")
+
+		if got := public.cache.Load(); got.links[storyID] != base || strings.Contains(string(got.reader.data), "?") {
+			t.Errorf("unexpected link for %q: %s", base, got.reader.data)
+		}
+	}
+}
+
+func TestHackerNewsDiscussion(t *testing.T) {
+	t.Parallel()
+
+	const page = `<meta property="og:image" content="item?id=123#image">
+		<p>Not the discussion. This paragraph belongs to the navigation.</p>
+		<div class="toptext">Which <i>Linux</i> distro?<p>And why?</div>
+		<table class="comment-tree"><tr class="athing comtr"><td>
+		<span class="comhead"><a href="user?id=alice">alice</a> <a href="item?id=3">2 hours ago</a></span>
+		<div class="comment"><div class="commtext c00">Debian &amp; Fedora.<p>Stable.<script>hidden</script></div>
+		<div class="reply"><a href="reply?id=3">reply</a></div></div></td></tr>
+		<tr class="athing comtr"><td><div class="commtext c5a">Arch.<span hidden>secret</span></div></td></tr>
+		<tr class="athing comtr" hidden><td><div class="commtext">hidden reply</div></td></tr></table>`
+
+	extract := func(raw, body string) previewContent {
+		t.Helper()
+
+		store := newPreviewStore()
+		transport := publisher(func(*http.Request) (*http.Response, error) {
+			return response(http.StatusOK, pageHTML, body), nil
+		})
+		store.client.Transport, store.hnClient.Transport = transport, transport
+
+		return store.fetch(t.Context(), raw, false)
+	}
+
+	const want = `{"paragraphs":["Which Linux distro? And why?","alice: Debian \u0026 Fedora. Stable.","Arch."],` +
+		`"truncated":false}`
+	if got := extract(hnThread, page); string(got.body) != want || got.imageURL != hnPage {
+		t.Errorf("unexpected discussion: %s, image %q", got.body, got.imageURL)
+	}
+
+	if got := extract(link, page); !strings.Contains(string(got.body), "Not the discussion") ||
+		strings.Contains(string(got.body), "Debian") {
+		t.Errorf("changed ordinary article extraction: %s", got.body)
+	}
+
+	for _, body := range []string{page + `<aside>Subscribe to continue</aside>`, page + "\xff", storyHTML} {
+		if got := extract(hnThread, body); got.body != nil {
+			t.Errorf("unexpected fallback: %s", got.body)
+		}
+	}
+}
+
+func TestHackerNewsHTTP1(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.ProtoMajor != 1 {
+			t.Errorf("HN rejects %s", req.Proto)
+		}
+
+		writer.Header().Set("Content-Type", pageHTML)
+		_, _ = io.WriteString(writer, `<div class="toptext">Which distro?</div>`)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	store := newPreviewStore()
+	transport, _ := store.hnClient.Transport.(*http.Transport)
+	testTransport, _ := server.Client().Transport.(*http.Transport)
+	transport.TLSClientConfig = testTransport.TLSClientConfig.Clone()
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+
+	if got := store.fetch(t.Context(), hnThread, false); got.body == nil {
+		t.Fatal("expected a discussion preview")
 	}
 }
 

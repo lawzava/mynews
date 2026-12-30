@@ -49,18 +49,18 @@ type guid struct {
 func renderPublic(next snapshot) (*representations, error) {
 	safe := sanitize(next.Document)
 
-	projection, err := render(safe)
+	projection, err := render(safe.subscriptions)
 	if err != nil {
 		return nil, err
 	}
 
-	data, err := json.Marshal(next.project(safe))
+	data, err := json.Marshal(next.project(safe.reader))
 	if err != nil {
 		return nil, fmt.Errorf("rendering reader: %w", err)
 	}
 
 	projection.reader = cached(data, projection.json.contentType)
-	projection.links = previewLinks(safe)
+	projection.links = previewLinks(safe.reader)
 
 	return projection, nil
 }

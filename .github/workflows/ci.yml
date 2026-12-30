@@ -16,6 +16,9 @@ jobs:
       - name: Run tests
         run: go test -tags=test -race ./...
 
+      - name: Test reader
+        run: node --test internal/pkg/feed/reader/reader.test.mjs
+
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:

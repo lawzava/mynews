@@ -10,6 +10,9 @@ func TestParseUTCZones(t *testing.T) {
 	t.Parallel()
 
 	for input, hour := range map[string]int{
+		"Mon,02 January 2006 15:30:00 UTC":    15,
+		"Mon,2 Jan 2006 15:04:05 UTC":         15,
+		"Mon, Jan 2 2006 09:00:00 -0700":      16,
 		"Wed, 26 Aug 2026 09:00:00 PDT":       16,
 		"Wed, 26 Aug 2026 09:00:00 PST":       17,
 		"Wed, 5 Aug 2026 09:00:00 EDT":        13,
